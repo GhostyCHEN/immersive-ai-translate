@@ -1,0 +1,311 @@
+/**
+ * Immersive AI Translate — Popup Controller
+ */
+
+'use strict';
+
+const IS_WIN = /Win/i.test(navigator.platform || navigator.userAgent);
+const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+const START_CMD = IS_WIN ? 'start.bat' : './start.sh';
+
+let settings = null;
+let currentTab = null;
+let currentHost = '';
+let isPageTranslating = false;
+
+const $ = (id) => document.getElementById(id);
+
+function bgMessage(payload) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(payload, (resp) => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      resolve(resp || { ok: false, error: '无响应' });
+    });
+  });
+}
+
+function tabMessage(tabId, payload) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, payload, (resp) => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      resolve(resp || { ok: false });
+    });
+  });
+}
+
+async function updateSetting(partial) {
+  const resp = await bgMessage({ type: 'SAVE_SETTINGS', settings: partial });
+  if (resp.ok) {
+    settings = resp.settings;
+  }
+}
+
+function renderToggleBtn() {
+  const btn = $('toggleBtn');
+  const label = $('toggleBtnLabel');
+  const retranslateBtn = $('retranslateBtn');
+
+  if (!currentTab || !/^https?:|^file:/i.test(currentTab.url || '')) {
+    btn.disabled = true;
+    label.textContent = '当前页面不支持翻译';
+    retranslateBtn.classList.add('hidden');
+    return;
+  }
+
+  btn.disabled = false;
+  btn.classList.toggle('active', isPageTranslating);
+  label.textContent = isPageTranslating ? '恢复原文' : '开始沉浸翻译';
+  retranslateBtn.classList.toggle('hidden', !isPageTranslating);
+}
+
+function renderSettingsUI() {
+  if (!settings) return;
+
+  // Display mode segmented buttons
+  document.querySelectorAll('#displayModeGroup .seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.value === settings.displayMode);
+  });
+
+  // Theme chips
+  document.querySelectorAll('#themeGroup .theme-chip').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.value === settings.theme);
+  });
+
+  $('styleSelect').value = settings.style || 'natural';
+  $('effortSelect').value = settings.effort || 'low';
+  $('showFloatingToggle').checked = Boolean(settings.showFloatingButton);
+  $('hoverToggle').checked = Boolean(settings.hoverTranslate);
+  $('selectionToggle').checked = Boolean(settings.selectionTranslate);
+  $('serverUrlInput').value = settings.serverUrl || 'http://127.0.0.1:17865';
+  $('batchSizeInput').value = settings.batchSize || 6;
+
+  if (currentHost) {
+    $('autoDomainRow').classList.remove('hidden');
+    $('autoDomainLabel').textContent = `自动翻译 ${currentHost}`;
+    $('autoDomainToggle').checked = Array.isArray(settings.autoDomains)
+      && settings.autoDomains.includes(currentHost);
+  } else {
+    $('autoDomainRow').classList.add('hidden');
+  }
+}
+
+function populateModels(models) {
+  const select = $('modelSelect');
+  const selected = settings?.model || 'default';
+  select.innerHTML = '';
+
+  const defaultOpt = document.createElement('option');
+  defaultOpt.value = 'default';
+  defaultOpt.textContent = '默认（跟随当前 agy）';
+  select.appendChild(defaultOpt);
+
+  const list = Array.isArray(models) ? models : [];
+  for (const m of list) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = m;
+    select.appendChild(opt);
+  }
+
+  if (selected !== 'default' && !list.includes(selected)) {
+    const customOpt = document.createElement('option');
+    customOpt.value = selected;
+    customOpt.textContent = selected;
+    select.appendChild(customOpt);
+  }
+  select.value = selected;
+}
+
+async function checkHealth(refresh = false) {
+  const pill = $('statusPill');
+  const statusText = $('statusText');
+  const alertBanner = $('alertBanner');
+
+  pill.className = 'status-pill status-checking';
+  statusText.textContent = '检测中…';
+
+  const resp = await bgMessage({ type: 'CHECK_HEALTH', refresh });
+
+  if (!resp.ok || !resp.health) {
+    pill.className = 'status-pill status-err';
+    statusText.textContent = '服务未启动';
+    alertBanner.classList.remove('hidden', 'alert-warn');
+    $('alertTitle').textContent = '本地翻译服务未运行';
+    $('alertDesc').textContent = IS_WIN
+      ? '免 API Key 翻译需要先在项目目录双击 start.bat 或在终端运行：'
+      : '免 API Key 翻译需要先在项目目录终端启动本地 agy 桥接服务：';
+    $('alertCmd').textContent = START_CMD;
+    return;
+  }
+
+  const h = resp.health;
+  $('cacheCount').textContent = String(h.cacheSize ?? 0);
+  populateModels(h.models || []);
+
+  if (!h.ok) {
+    pill.className = 'status-pill status-err';
+    statusText.textContent = '缺少 agy';
+    alertBanner.classList.remove('hidden', 'alert-warn');
+    $('alertTitle').textContent = '未检测到本地 agy CLI';
+    $('alertDesc').textContent = '请先安装 Antigravity CLI (agy)，或确认其在系统 PATH 中。';
+    $('alertCmd').textContent = IS_WIN ? 'where agy' : 'which agy';
+    return;
+  }
+
+  if (h.authenticated === false) {
+    pill.className = 'status-pill status-warn';
+    statusText.textContent = '需登录 agy';
+    alertBanner.classList.remove('hidden');
+    alertBanner.classList.add('alert-warn');
+    $('alertTitle').textContent = '本地 agy 尚未登录授权';
+    $('alertDesc').textContent = '请先在终端运行一次 agy 完成账号登录，即可免 Key 使用：';
+    $('alertCmd').textContent = 'agy';
+    return;
+  }
+
+  pill.className = 'status-pill status-ok';
+  statusText.textContent = `已连接 · ${h.engine || 'agy'}`;
+  alertBanner.classList.add('hidden');
+}
+
+async function init() {
+  // 1. Load settings
+  const settingsResp = await bgMessage({ type: 'GET_SETTINGS' });
+  if (settingsResp.ok) {
+    settings = settingsResp.settings;
+  }
+
+  // 2. Inspect active tab
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  currentTab = tab || null;
+  if (tab?.url && /^https?:/i.test(tab.url)) {
+    try {
+      currentHost = new URL(tab.url).hostname;
+    } catch {
+      currentHost = '';
+    }
+    const pageState = await tabMessage(tab.id, { type: 'GET_PAGE_STATE' });
+    if (pageState?.ok) {
+      isPageTranslating = Boolean(pageState.isTranslating);
+    }
+  }
+
+  renderSettingsUI();
+  renderToggleBtn();
+  const kbdEl = document.querySelector('#toggleBtn .kbd');
+  if (kbdEl) kbdEl.textContent = IS_MAC ? 'Option+T' : 'Alt+T';
+  checkHealth(false);
+
+  // Event bindings ----------------------------------------------------------
+
+  $('statusPill').addEventListener('click', () => checkHealth(true));
+  $('recheckBtn').addEventListener('click', () => checkHealth(true));
+
+  $('copyCmdBtn').addEventListener('click', async () => {
+    const cmd = $('alertCmd').textContent || START_CMD;
+    await navigator.clipboard.writeText(cmd);
+    $('copyCmdBtn').textContent = '已复制';
+    setTimeout(() => ($('copyCmdBtn').textContent = '复制'), 1500);
+  });
+
+  $('toggleBtn').addEventListener('click', async () => {
+    if (!currentTab?.id) return;
+    const resp = await tabMessage(currentTab.id, { type: 'TOGGLE_TRANSLATE' });
+    if (resp?.ok) {
+      isPageTranslating = Boolean(resp.isTranslating);
+      renderToggleBtn();
+    } else {
+      // Tab might have been opened before extension install/reload
+      $('testOutput').classList.remove('hidden');
+      $('testOutput').textContent = '提示：请先刷新当前网页，再点击开始翻译。';
+      document.querySelector('.advanced').open = true;
+    }
+  });
+
+  $('retranslateBtn').addEventListener('click', async () => {
+    if (!currentTab?.id) return;
+    await tabMessage(currentTab.id, { type: 'RETRANSLATE' });
+  });
+
+  document.querySelectorAll('#displayModeGroup .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await updateSetting({ displayMode: btn.dataset.value });
+      renderSettingsUI();
+    });
+  });
+
+  document.querySelectorAll('#themeGroup .theme-chip').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await updateSetting({ theme: btn.dataset.value });
+      renderSettingsUI();
+    });
+  });
+
+  $('styleSelect').addEventListener('change', (e) => updateSetting({ style: e.target.value }));
+  $('modelSelect').addEventListener('change', (e) => updateSetting({ model: e.target.value }));
+  $('effortSelect').addEventListener('change', (e) => updateSetting({ effort: e.target.value }));
+
+  $('showFloatingToggle').addEventListener('change', (e) =>
+    updateSetting({ showFloatingButton: e.target.checked })
+  );
+  $('hoverToggle').addEventListener('change', (e) =>
+    updateSetting({ hoverTranslate: e.target.checked })
+  );
+  $('selectionToggle').addEventListener('change', (e) =>
+    updateSetting({ selectionTranslate: e.target.checked })
+  );
+
+  $('autoDomainToggle').addEventListener('change', async (e) => {
+    if (!currentHost) return;
+    const list = new Set(settings.autoDomains || []);
+    if (e.target.checked) list.add(currentHost);
+    else list.delete(currentHost);
+    await updateSetting({ autoDomains: Array.from(list) });
+  });
+
+  $('saveServerBtn').addEventListener('click', async () => {
+    const url = $('serverUrlInput').value.trim();
+    if (!url) return;
+    await updateSetting({ serverUrl: url });
+    checkHealth(true);
+  });
+
+  $('batchSizeInput').addEventListener('change', (e) => {
+    const val = Math.max(2, Math.min(12, Number(e.target.value) || 6));
+    e.target.value = val;
+    updateSetting({ batchSize: val });
+  });
+
+  $('clearCacheBtn').addEventListener('click', async () => {
+    const resp = await bgMessage({ type: 'CLEAR_CACHE' });
+    if (resp.ok) {
+      $('cacheCount').textContent = '0';
+      $('testOutput').classList.remove('hidden');
+      $('testOutput').textContent = '已清空本地翻译缓存。';
+    }
+  });
+
+  $('testTranslateBtn').addEventListener('click', async () => {
+    const out = $('testOutput');
+    out.classList.remove('hidden');
+    out.textContent = '正在调用本地 agy 测试翻译…';
+    const resp = await bgMessage({
+      type: 'TRANSLATE_SINGLE',
+      text: 'Immersive translation powered by your local Antigravity client is ready.',
+    });
+    if (resp.ok) {
+      out.textContent = `✓ 成功 (${resp.durationMs}ms${resp.cached ? ', 命中缓存' : ''})：${resp.text}`;
+      checkHealth(false);
+    } else {
+      out.textContent = `✕ 失败：${resp.error}`;
+    }
+  });
+}
+
+init();

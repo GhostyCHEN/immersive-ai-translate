@@ -1,0 +1,13 @@
+{
+  "name": "immersive-ai-translate",
+  "version": "1.0.0",
+  "description": "Zero-API-key Chrome extension for immersive bilingual Chinese translation powered by local Antigravity CLI (agy). Works on macOS, Windows, and Linux.",
+  "private": true,
+  "scripts": {
+    "start": "node server/index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}

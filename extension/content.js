@@ -1,0 +1,1179 @@
+/**
+ * Immersive AI Translate — Content Script
+ *
+ * Features:
+ * - Smart DOM block extraction (skips code, inputs, nav chrome, already-Chinese text)
+ * - Inline <code> / <kbd> placeholder preservation
+ * - Viewport-first lazy translation via IntersectionObserver + SPA MutationObserver
+ * - Batched concurrent requests routed through MV3 background worker -> local `agy` server
+ * - Bilingual & Translation-Only display modes + 4 visual themes
+ * - Draggable Floating Action Pill, Alt/Option+Hover single-block translate, Selection popover
+ */
+
+'use strict';
+
+(() => {
+  if (window.__IAT_LOADED__) return;
+  window.__IAT_LOADED__ = true;
+
+  // -------------------------------------------------------------------------
+  // State & Configuration
+  // -------------------------------------------------------------------------
+
+  const IGNORED_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED',
+    'SVG', 'MATH', 'CANVAS', 'VIDEO', 'AUDIO', 'IMG', 'PICTURE', 'SOURCE',
+    'CODE', 'PRE', 'KBD', 'SAMP', 'VAR',
+    'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON', 'LABEL',
+    'NAV', 'FOOTER', 'ASIDE', 'FORM',
+  ]);
+
+  const INLINE_CODE_TAGS = new Set(['CODE', 'KBD', 'SAMP', 'VAR']);
+
+  const BLOCK_CANDIDATE_TAGS = new Set([
+    'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'LI', 'BLOCKQUOTE', 'FIGCAPTION', 'DT', 'DD',
+    'SUMMARY', 'CAPTION', 'TD', 'TH',
+  ]);
+
+  const LEAF_CONTAINER_TAGS = new Set([
+    'DIV', 'ARTICLE', 'SECTION', 'MAIN', 'HEADER', 'SPAN',
+  ]);
+
+  let settings = {
+    serverUrl: 'http://127.0.0.1:17865',
+    displayMode: 'bilingual',
+    style: 'natural',
+    theme: 'border',
+    model: 'default',
+    effort: 'low',
+    showFloatingButton: true,
+    hoverTranslate: true,
+    selectionTranslate: true,
+    batchSize: 6,
+    autoDomains: [],
+  };
+
+  let isTranslatingPage = false;
+  let blockIdSeq = 0;
+  let activeBatches = 0;
+  const MAX_TAB_CONCURRENT_BATCHES = 1;
+
+  /** @type {Map<HTMLElement, {id: string, text: string, codeSnippets: string[], status: string, node: HTMLElement | null}>} */
+  const trackedBlocks = new Map();
+  /** @type {HTMLElement[]} */
+  const pendingQueue = [];
+  let flushTimer = null;
+
+  let intersectionObserver = null;
+  let mutationObserver = null;
+  let mutationDebounceTimer = null;
+  let lastErrorToastAt = 0;
+
+  // Hover-to-translate state
+  let altPressed = false;
+  let hoveredEl = null;
+
+  // Selection popover state
+  let selTriggerEl = null;
+  let selPopoverEl = null;
+  let currentSelectionText = '';
+
+  // Floating button refs
+  let fabRoot = null;
+  let fabMainBtn = null;
+  let fabStatusEl = null;
+
+  // -------------------------------------------------------------------------
+  // Messaging Helper
+  // -------------------------------------------------------------------------
+
+  function sendMessage(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(payload, (resp) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message, code: 'RUNTIME_ERROR' });
+            return;
+          }
+          resolve(resp || { ok: false, error: '空响应' });
+        });
+      } catch (err) {
+        resolve({ ok: false, error: err.message || '扩展通信失败', code: 'RUNTIME_ERROR' });
+      }
+    });
+  }
+
+  function updateBadge(text, color = '#2563eb') {
+    sendMessage({ type: 'UPDATE_BADGE', text, color });
+  }
+
+  // -------------------------------------------------------------------------
+  // Toast Notifications
+  // -------------------------------------------------------------------------
+
+  let toastTimer = null;
+  function showToast(message, isError = false) {
+    const existing = document.querySelector('.iat-toast');
+    if (existing) existing.remove();
+    if (toastTimer) clearTimeout(toastTimer);
+
+    const el = document.createElement('div');
+    el.className = `iat-toast${isError ? ' iat-toast-error' : ''}`;
+    el.textContent = message;
+    document.body.appendChild(el);
+
+    toastTimer = setTimeout(() => {
+      el.remove();
+    }, isError ? 5200 : 2800);
+  }
+
+  function maybeShowErrorToast(errMessage, code) {
+    const now = Date.now();
+    if (now - lastErrorToastAt < 4000) return;
+    lastErrorToastAt = now;
+
+    if (code === 'SERVER_UNREACHABLE') {
+      const isWin = /Win/i.test(navigator.platform || navigator.userAgent);
+      showToast(
+        isWin
+          ? '未连接到本地 AI 翻译服务：请先双击项目目录下的 start.bat 启动服务。'
+          : '未连接到本地 AI 翻译服务：请先在终端运行 ./start.sh 启动服务。',
+        true
+      );
+    } else if (code === 'AUTH_REQUIRED') {
+      showToast('本地 agy 尚未登录：请在终端运行一次 `agy` 完成授权后再试。', true);
+    } else {
+      showToast(`翻译失败：${errMessage}`, true);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Text Extraction & Filtering
+  // -------------------------------------------------------------------------
+
+  function isIgnoredElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (IGNORED_TAGS.has(el.tagName)) return true;
+    if (el.isContentEditable) return true;
+    if (el.getAttribute('translate') === 'no') return true;
+    if (el.classList?.contains('notranslate')) return true;
+    if (
+      el.classList?.contains('iat-trans') ||
+      el.classList?.contains('iat-fab') ||
+      el.classList?.contains('iat-popover') ||
+      el.classList?.contains('iat-sel-trigger') ||
+      el.classList?.contains('iat-toast')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasIgnoredAncestor(el) {
+    let cur = el;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (isIgnoredElement(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isElementVisible(el) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  /**
+   * Extract readable text from an element while turning inline <code>/<kbd>
+   * into placeholders [[0]], [[1]] so the AI preserves them verbatim.
+   */
+  function extractBlockContent(el) {
+    const codeSnippets = [];
+    const parts = [];
+
+    function walk(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push(node.nodeValue);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+      const tag = node.tagName;
+      if (
+        node.classList?.contains('iat-trans') ||
+        tag === 'SCRIPT' ||
+        tag === 'STYLE' ||
+        tag === 'NOSCRIPT' ||
+        tag === 'SVG' ||
+        tag === 'MATH' ||
+        node.getAttribute('aria-hidden') === 'true'
+      ) {
+        return;
+      }
+
+      if (tag === 'BR') {
+        parts.push('\n');
+        return;
+      }
+
+      if (INLINE_CODE_TAGS.has(tag)) {
+        const snippet = (node.textContent || '').trim();
+        if (snippet && snippet.length <= 120) {
+          const idx = codeSnippets.length;
+          codeSnippets.push(snippet);
+          parts.push(`[[${idx}]]`);
+          return;
+        }
+      }
+
+      for (const child of node.childNodes) {
+        walk(child);
+      }
+    }
+
+    walk(el);
+    const normalized = parts
+      .join('')
+      .replace(/[ \t\r\f\v]+/g, ' ')
+      .replace(/\n\s+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    return { text: normalized, codeSnippets };
+  }
+
+  function shouldTranslateText(text) {
+    if (!text) return false;
+    // Strip code placeholders before measuring translatable content
+    const stripped = text.replace(/\[\[\d+\]\]/g, '').trim();
+    if (stripped.length < 3) return false;
+
+    // Skip URLs, emails, paths, pure numbers/symbols
+    if (/^(https?:\/\/|www\.|mailto:|\/[\w./-]+$)/i.test(stripped)) return false;
+    if (/^[\d\s.,:%+\-–—/()[\]{}#$€£¥@!?'"`~^*=_|\\]+$/.test(stripped)) return false;
+
+    // Skip single short uppercase acronym/token (e.g. "API", "JSON", "v2.4")
+    if (/^[A-Za-z0-9_.\-@/#]{1,12}$/.test(stripped) && !/[a-z]{4,}/.test(stripped)) {
+      return false;
+    }
+
+    // Check Japanese Kana: always translate Japanese to Chinese
+    const hasJapaneseKana = /[\u3040-\u30ff]/.test(stripped);
+    if (hasJapaneseKana) return true;
+
+    // Check Korean Hangul: always translate Korean to Chinese
+    const hasKorean = /[\uac00-\ud7af\u1100-\u11ff]/.test(stripped);
+    if (hasKorean) return true;
+
+    // Check Chinese Han ratio vs foreign letters
+    const hanMatches = stripped.match(/[\u4e00-\u9fff]/g) || [];
+    const foreignMatches = stripped.match(/[A-Za-zÀ-ÖØ-öø-ÿ\u0400-\u04ff\u0370-\u03ff\u0600-\u06ff]/g) || [];
+
+    if (foreignMatches.length < 2) return false;
+
+    const totalLangChars = hanMatches.length + foreignMatches.length;
+    const hanRatio = totalLangChars > 0 ? hanMatches.length / totalLangChars : 0;
+
+    // Already predominantly Chinese
+    if (hanRatio > 0.55 && foreignMatches.length < 16) {
+      return false;
+    }
+
+    return true;
+  }
+
+  function hasBlockChildWithText(el) {
+    for (const child of el.children) {
+      if (isIgnoredElement(child)) continue;
+      if (BLOCK_CANDIDATE_TAGS.has(child.tagName)) {
+        if ((child.textContent || '').trim().length >= 3) return true;
+      }
+      if (child.tagName === 'DIV' || child.tagName === 'SECTION' || child.tagName === 'ARTICLE') {
+        const display = window.getComputedStyle(child).display;
+        if (display === 'block' || display === 'flex' || display === 'grid' || display === 'list-item') {
+          if ((child.textContent || '').trim().length >= 3) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasDirectTextContent(el) {
+    for (const node of el.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE && node.nodeValue.trim().length >= 3) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isCandidateBlock(el) {
+    if (isIgnoredElement(el)) return false;
+    if (hasIgnoredAncestor(el.parentElement)) return false;
+    if (el.dataset.iatBlockId) return false;
+
+    const tag = el.tagName;
+    if (BLOCK_CANDIDATE_TAGS.has(tag)) {
+      // Avoid translating parent container if it wraps child block paragraphs (e.g. <li><p>...</p></li>)
+      if ((tag === 'LI' || tag === 'BLOCKQUOTE' || tag === 'TD' || tag === 'TH' || tag === 'DD') && hasBlockChildWithText(el)) {
+        return false;
+      }
+      return true;
+    }
+
+    if (LEAF_CONTAINER_TAGS.has(tag)) {
+      if (tag === 'SPAN') {
+        // Only treat block-level spans or standalone text spans with substantial text
+        const display = window.getComputedStyle(el).display;
+        if (display === 'inline') return false;
+      }
+      if (hasBlockChildWithText(el)) return false;
+      if (!hasDirectTextContent(el) && el.children.length > 4) return false;
+      return true;
+    }
+
+    return false;
+  }
+
+  function collectTranslatableBlocks(root = document.body) {
+    if (!root) return [];
+    const results = [];
+    const visited = new Set();
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        if (isIgnoredElement(node)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    let node = walker.currentNode;
+    while (node) {
+      if (node !== document.body && !visited.has(node) && isCandidateBlock(node)) {
+        if (isElementVisible(node)) {
+          const { text, codeSnippets } = extractBlockContent(node);
+          if (shouldTranslateText(text) && text.length <= 3500) {
+            // Skip if an ancestor was already picked
+            let parentPicked = false;
+            let p = node.parentElement;
+            while (p && p !== root) {
+              if (visited.has(p) || trackedBlocks.has(p)) {
+                parentPicked = true;
+                break;
+              }
+              p = p.parentElement;
+            }
+            if (!parentPicked) {
+              visited.add(node);
+              results.push({ el: node, text, codeSnippets });
+            }
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+
+    return results;
+  }
+
+  // -------------------------------------------------------------------------
+  // Rendering Translated Text into DOM
+  // -------------------------------------------------------------------------
+
+  function renderTranslationContent(container, translatedText, codeSnippets) {
+    container.textContent = '';
+    if (!codeSnippets || codeSnippets.length === 0) {
+      container.textContent = translatedText;
+      return;
+    }
+
+    const parts = translatedText.split(/(\[\[\d+\]\])/g);
+    for (const part of parts) {
+      const m = part.match(/^\[\[(\d+)\]\]$/);
+      if (m) {
+        const idx = Number(m[1]);
+        if (codeSnippets[idx] !== undefined) {
+          const codeEl = document.createElement('code');
+          codeEl.className = 'iat-inline-code';
+          codeEl.textContent = codeSnippets[idx];
+          container.appendChild(codeEl);
+          continue;
+        }
+      }
+      if (part) {
+        container.appendChild(document.createTextNode(part));
+      }
+    }
+  }
+
+  function ensurePlaceholderNode(el, info) {
+    if (info.node && info.node.isConnected) return info.node;
+
+    // Capture original computed font metrics for seamless Translation-Only mode
+    const cs = window.getComputedStyle(el);
+    el.style.setProperty('--iat-fs', cs.fontSize || '16px');
+    el.style.setProperty('--iat-lh', cs.lineHeight === 'normal' ? '1.6' : cs.lineHeight);
+
+    const span = document.createElement('span');
+    span.className = 'iat-trans iat-loading';
+    span.setAttribute('data-iat-for', info.id);
+    span.setAttribute('translate', 'no');
+
+    const spinner = document.createElement('span');
+    spinner.className = 'iat-spinner';
+    const label = document.createElement('span');
+    label.textContent = 'AI 翻译中…';
+    span.appendChild(spinner);
+    span.appendChild(label);
+
+    el.appendChild(span);
+    info.node = span;
+    return span;
+  }
+
+  function applyTranslationToBlock(el, info, translatedText) {
+    const node = ensurePlaceholderNode(el, info);
+    node.classList.remove('iat-loading', 'iat-error');
+    renderTranslationContent(node, translatedText, info.codeSnippets);
+    el.setAttribute('data-iat-translated', '1');
+    info.status = 'done';
+  }
+
+  function applyErrorToBlock(el, info, message) {
+    const node = ensurePlaceholderNode(el, info);
+    node.classList.remove('iat-loading');
+    node.classList.add('iat-error');
+    node.textContent = `[点击重试] ${message}`;
+    node.onclick = (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      info.status = 'queued';
+      node.classList.remove('iat-error');
+      node.classList.add('iat-loading');
+      node.textContent = '重试翻译中…';
+      pendingQueue.unshift(el);
+      scheduleFlush();
+    };
+    info.status = 'error';
+  }
+
+  // -------------------------------------------------------------------------
+  // Batch Scheduler
+  // -------------------------------------------------------------------------
+
+  function updateProgressUI() {
+    let done = 0;
+    let total = 0;
+    for (const info of trackedBlocks.values()) {
+      if (info.status !== 'idle') {
+        total += 1;
+        if (info.status === 'done') done += 1;
+      }
+    }
+
+    if (fabMainBtn && fabStatusEl) {
+      fabMainBtn.classList.toggle('iat-active', isTranslatingPage);
+      if (!isTranslatingPage) {
+        fabStatusEl.textContent = '';
+      } else if (activeBatches > 0 || pendingQueue.length > 0) {
+        fabStatusEl.textContent = `${done}/${Math.max(total, done)}`;
+      } else {
+        fabStatusEl.textContent = done > 0 ? '已译' : '就绪';
+      }
+    }
+
+    if (!isTranslatingPage) {
+      updateBadge('');
+    } else if (activeBatches > 0) {
+      updateBadge('...', '#0ea5e9');
+    } else {
+      updateBadge('译', '#2563eb');
+    }
+  }
+
+  function scheduleFlush() {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushQueue();
+    }, 110);
+  }
+
+  function flushQueue() {
+    while (activeBatches < MAX_TAB_CONCURRENT_BATCHES && pendingQueue.length > 0) {
+      const maxItems = Math.max(1, Math.min(15, Number(settings.batchSize) || 6));
+      const maxChars = 1800;
+
+      const batch = [];
+      let charCount = 0;
+
+      while (pendingQueue.length > 0 && batch.length < maxItems) {
+        const el = pendingQueue[0];
+        const info = trackedBlocks.get(el);
+        if (!info || !el.isConnected || info.status !== 'queued') {
+          pendingQueue.shift();
+          continue;
+        }
+        if (batch.length > 0 && charCount + info.text.length > maxChars) {
+          break;
+        }
+        pendingQueue.shift();
+        info.status = 'loading';
+        ensurePlaceholderNode(el, info);
+        batch.push({ el, info });
+        charCount += info.text.length;
+      }
+
+      if (batch.length === 0) break;
+      processBatch(batch);
+    }
+    updateProgressUI();
+  }
+
+  async function processBatch(batch) {
+    activeBatches += 1;
+    updateProgressUI();
+
+    try {
+      const payloadItems = batch.map(({ info }) => ({
+        id: info.id,
+        text: info.text,
+      }));
+
+      const resp = await sendMessage({
+        type: 'TRANSLATE_BATCH',
+        items: payloadItems,
+        contextTitle: document.title || '',
+      });
+
+      if (!resp.ok) {
+        const errMsg = resp.error || '翻译失败';
+        maybeShowErrorToast(errMsg, resp.code);
+        for (const { el, info } of batch) {
+          if (el.isConnected) {
+            applyErrorToBlock(el, info, resp.code === 'SERVER_UNREACHABLE' ? '本地服务未启动' : errMsg);
+          }
+        }
+        return;
+      }
+
+      const resultMap = new Map();
+      for (const r of resp.results || []) {
+        resultMap.set(String(r.id), r.text);
+      }
+
+      for (const { el, info } of batch) {
+        if (!el.isConnected) continue;
+        // User may have cancelled translation while request was in flight
+        if (!trackedBlocks.has(el)) continue;
+        const translated = resultMap.get(info.id);
+        if (translated) {
+          applyTranslationToBlock(el, info, translated);
+        } else {
+          applyErrorToBlock(el, info, '未返回译文');
+        }
+      }
+    } finally {
+      activeBatches -= 1;
+      updateProgressUI();
+      if (pendingQueue.length > 0) {
+        flushQueue();
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Page Translation Lifecycle
+  // -------------------------------------------------------------------------
+
+  function registerBlocks(blocks) {
+    for (const { el, text, codeSnippets } of blocks) {
+      if (trackedBlocks.has(el)) continue;
+      const id = String(++blockIdSeq);
+      el.dataset.iatBlockId = id;
+      trackedBlocks.set(el, {
+        id,
+        text,
+        codeSnippets,
+        status: 'idle',
+        node: null,
+      });
+      intersectionObserver?.observe(el);
+    }
+  }
+
+  function startPageTranslation() {
+    if (isTranslatingPage) return;
+    isTranslatingPage = true;
+    applyVisualAttributes();
+
+    intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        if (!isTranslatingPage) return;
+        let added = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          const info = trackedBlocks.get(el);
+          if (info && info.status === 'idle') {
+            info.status = 'queued';
+            pendingQueue.push(el);
+            intersectionObserver.unobserve(el);
+            added = true;
+          }
+        }
+        if (added) scheduleFlush();
+      },
+      { rootMargin: '450px 0px' }
+    );
+
+    const blocks = collectTranslatableBlocks(document.body);
+    registerBlocks(blocks);
+
+    // Watch for dynamically appended content (infinite scroll, SPA navigation)
+    mutationObserver = new MutationObserver((mutations) => {
+      if (!isTranslatingPage) return;
+      let hasAddedElements = false;
+      for (const m of mutations) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType === Node.ELEMENT_NODE && !isIgnoredElement(n)) {
+            hasAddedElements = true;
+            break;
+          }
+        }
+        if (hasAddedElements) break;
+      }
+      if (!hasAddedElements) return;
+
+      if (mutationDebounceTimer) clearTimeout(mutationDebounceTimer);
+      mutationDebounceTimer = setTimeout(() => {
+        if (!isTranslatingPage) return;
+        const fresh = collectTranslatableBlocks(document.body);
+        registerBlocks(fresh);
+      }, 450);
+    });
+
+    mutationObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+
+    updateProgressUI();
+    if (blocks.length === 0) {
+      showToast('当前页面没有检测到需要翻译的外语段落。');
+    }
+  }
+
+  function stopPageTranslation() {
+    isTranslatingPage = false;
+
+    if (intersectionObserver) {
+      intersectionObserver.disconnect();
+      intersectionObserver = null;
+    }
+    if (mutationObserver) {
+      mutationObserver.disconnect();
+      mutationObserver = null;
+    }
+    if (mutationDebounceTimer) {
+      clearTimeout(mutationDebounceTimer);
+      mutationDebounceTimer = null;
+    }
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+
+    pendingQueue.length = 0;
+
+    for (const [el, info] of trackedBlocks.entries()) {
+      if (info.node && info.node.isConnected) {
+        info.node.remove();
+      }
+      el.removeAttribute('data-iat-translated');
+      el.removeAttribute('data-iat-block-id');
+      el.style.removeProperty('--iat-fs');
+      el.style.removeProperty('--iat-lh');
+    }
+    trackedBlocks.clear();
+
+    // Clean any orphaned nodes (e.g. from hover-translate)
+    document.querySelectorAll('.iat-trans').forEach((n) => n.remove());
+    document.querySelectorAll('[data-iat-translated]').forEach((el) => {
+      el.removeAttribute('data-iat-translated');
+      el.removeAttribute('data-iat-block-id');
+    });
+
+    updateProgressUI();
+  }
+
+  function togglePageTranslation() {
+    if (isTranslatingPage) {
+      stopPageTranslation();
+    } else {
+      startPageTranslation();
+    }
+  }
+
+  function retranslatePage() {
+    stopPageTranslation();
+    startPageTranslation();
+  }
+
+  // -------------------------------------------------------------------------
+  // Alt / Option + Hover Single-Block Translation
+  // -------------------------------------------------------------------------
+
+  function findClosestTranslatableBlock(target) {
+    let cur = target;
+    let depth = 0;
+    while (cur && cur !== document.body && depth < 6) {
+      if (isIgnoredElement(cur)) return null;
+      if (BLOCK_CANDIDATE_TAGS.has(cur.tagName) || (LEAF_CONTAINER_TAGS.has(cur.tagName) && !hasBlockChildWithText(cur))) {
+        const { text } = extractBlockContent(cur);
+        if (shouldTranslateText(text)) return cur;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return null;
+  }
+
+  function clearHoverHighlight() {
+    if (hoveredEl) {
+      hoveredEl.classList.remove('iat-hover-target');
+      hoveredEl = null;
+    }
+  }
+
+  async function translateSingleBlock(el) {
+    if (!el) return;
+
+    // Toggle off if already translated individually
+    const existing = trackedBlocks.get(el);
+    if (existing && existing.status === 'done') {
+      if (existing.node) existing.node.remove();
+      el.removeAttribute('data-iat-translated');
+      el.removeAttribute('data-iat-block-id');
+      trackedBlocks.delete(el);
+      return;
+    }
+
+    const { text, codeSnippets } = extractBlockContent(el);
+    if (!shouldTranslateText(text)) return;
+
+    const id = String(++blockIdSeq);
+    el.dataset.iatBlockId = id;
+    const info = { id, text, codeSnippets, status: 'loading', node: null };
+    trackedBlocks.set(el, info);
+    ensurePlaceholderNode(el, info);
+
+    const resp = await sendMessage({
+      type: 'TRANSLATE_SINGLE',
+      text,
+      contextTitle: document.title || '',
+    });
+
+    if (!resp.ok) {
+      maybeShowErrorToast(resp.error || '翻译失败', resp.code);
+      applyErrorToBlock(el, info, resp.code === 'SERVER_UNREACHABLE' ? '本地服务未启动' : resp.error);
+      return;
+    }
+    if (el.isConnected) {
+      applyTranslationToBlock(el, info, resp.text);
+    }
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Alt') {
+      altPressed = true;
+    }
+  });
+
+  document.addEventListener('keyup', (e) => {
+    if (e.key === 'Alt') {
+      altPressed = false;
+      clearHoverHighlight();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    altPressed = false;
+    clearHoverHighlight();
+  });
+
+  document.addEventListener(
+    'mousemove',
+    (e) => {
+      if (!altPressed || !settings.hoverTranslate) {
+        clearHoverHighlight();
+        return;
+      }
+      const candidate = findClosestTranslatableBlock(e.target);
+      if (candidate !== hoveredEl) {
+        clearHoverHighlight();
+        if (candidate) {
+          hoveredEl = candidate;
+          hoveredEl.classList.add('iat-hover-target');
+        }
+      }
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (altPressed && settings.hoverTranslate && hoveredEl) {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = hoveredEl;
+        clearHoverHighlight();
+        translateSingleBlock(target);
+      }
+    },
+    true
+  );
+
+  // -------------------------------------------------------------------------
+  // Selection Translation Popover
+  // -------------------------------------------------------------------------
+
+  function removeSelectionUI() {
+    if (selTriggerEl) {
+      selTriggerEl.remove();
+      selTriggerEl = null;
+    }
+    if (selPopoverEl) {
+      selPopoverEl.remove();
+      selPopoverEl = null;
+    }
+  }
+
+  async function openSelectionPopover(text, x, y) {
+    removeSelectionUI();
+    const cleaned = String(text || '').trim();
+    if (!cleaned) return;
+
+    const pop = document.createElement('div');
+    pop.className = 'iat-popover';
+    pop.setAttribute('translate', 'no');
+
+    const header = document.createElement('div');
+    header.className = 'iat-popover-header';
+    header.innerHTML = '<span>沉浸 AI 翻译</span>';
+
+    const actions = document.createElement('div');
+    actions.className = 'iat-popover-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.className = 'iat-popover-btn';
+    copyBtn.textContent = '复制';
+    copyBtn.style.display = 'none';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'iat-popover-btn';
+    closeBtn.textContent = '关闭';
+    closeBtn.onclick = () => removeSelectionUI();
+
+    actions.appendChild(copyBtn);
+    actions.appendChild(closeBtn);
+    header.appendChild(actions);
+
+    const body = document.createElement('div');
+    body.className = 'iat-popover-body';
+
+    const origDiv = document.createElement('div');
+    origDiv.className = 'iat-popover-orig';
+    origDiv.textContent = cleaned.length > 260 ? `${cleaned.slice(0, 260)}…` : cleaned;
+
+    const resultDiv = document.createElement('div');
+    resultDiv.innerHTML = '<span class="iat-spinner"></span> 正在调用本地 AI 翻译…';
+
+    body.appendChild(origDiv);
+    body.appendChild(resultDiv);
+    pop.appendChild(header);
+    pop.appendChild(body);
+    document.body.appendChild(pop);
+    selPopoverEl = pop;
+
+    // Position safely inside viewport
+    const popRect = pop.getBoundingClientRect();
+    const left = Math.min(Math.max(12, x), window.innerWidth - popRect.width - 12);
+    const top = y + popRect.height + 16 > window.innerHeight
+      ? Math.max(12, y - popRect.height - 16)
+      : Math.max(12, y + 12);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+
+    const resp = await sendMessage({
+      type: 'TRANSLATE_SINGLE',
+      text: cleaned,
+      contextTitle: document.title || '',
+    });
+
+    if (!pop.isConnected) return;
+    if (!resp.ok) {
+      resultDiv.style.color = '#ef4444';
+      resultDiv.textContent = resp.error || '翻译失败';
+      return;
+    }
+
+    resultDiv.textContent = resp.text;
+    copyBtn.style.display = 'inline-block';
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(resp.text);
+        copyBtn.textContent = '已复制';
+        setTimeout(() => (copyBtn.textContent = '复制'), 1500);
+      } catch {
+        copyBtn.textContent = '复制失败';
+      }
+    };
+  }
+
+  document.addEventListener('mouseup', (e) => {
+    if (e.target.closest?.('.iat-popover, .iat-sel-trigger, .iat-fab')) return;
+    if (selPopoverEl) {
+      removeSelectionUI();
+    }
+    if (!settings.selectionTranslate) return;
+
+    setTimeout(() => {
+      const sel = window.getSelection();
+      const text = sel ? sel.toString().trim() : '';
+      if (selTriggerEl) {
+        selTriggerEl.remove();
+        selTriggerEl = null;
+      }
+
+      if (!text || text.length < 2 || text.length > 2500) return;
+      if (!shouldTranslateText(text)) return;
+
+      const activeTag = document.activeElement?.tagName;
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
+
+      currentSelectionText = text;
+      const btn = document.createElement('button');
+      btn.className = 'iat-sel-trigger';
+      btn.textContent = '译';
+      btn.title = '使用本地 AI 翻译选中内容';
+      btn.style.left = `${Math.min(window.innerWidth - 44, e.clientX + 8)}px`;
+      btn.style.top = `${Math.max(12, e.clientY - 36)}px`;
+      btn.onmousedown = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      btn.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openSelectionPopover(currentSelectionText, e.clientX, e.clientY);
+      };
+      document.body.appendChild(btn);
+      selTriggerEl = btn;
+    }, 10);
+  });
+
+  document.addEventListener('mousedown', (e) => {
+    if (e.target.closest?.('.iat-popover, .iat-sel-trigger')) return;
+    removeSelectionUI();
+  });
+
+  // -------------------------------------------------------------------------
+  // Floating Action Button (FAB)
+  // -------------------------------------------------------------------------
+
+  function createFloatingButton() {
+    if (fabRoot || !document.body) return;
+
+    fabRoot = document.createElement('div');
+    fabRoot.className = 'iat-fab';
+    fabRoot.setAttribute('translate', 'no');
+
+    const menu = document.createElement('div');
+    menu.className = 'iat-fab-menu';
+
+    const modeBtn = document.createElement('button');
+    modeBtn.className = 'iat-fab-menu-btn';
+    modeBtn.textContent = '切换 双语 / 仅译文';
+    modeBtn.onclick = async () => {
+      const nextMode = settings.displayMode === 'bilingual' ? 'translationOnly' : 'bilingual';
+      const resp = await sendMessage({ type: 'SAVE_SETTINGS', settings: { displayMode: nextMode } });
+      if (resp.ok) {
+        settings = resp.settings;
+        applyVisualAttributes();
+        showToast(nextMode === 'bilingual' ? '已切换：双语对照模式' : '已切换：仅译文模式');
+      }
+    };
+
+    const retryBtn = document.createElement('button');
+    retryBtn.className = 'iat-fab-menu-btn';
+    retryBtn.textContent = '重新扫描并翻译';
+    retryBtn.onclick = () => retranslatePage();
+
+    const hideBtn = document.createElement('button');
+    hideBtn.className = 'iat-fab-menu-btn';
+    hideBtn.textContent = '本次隐藏悬浮球';
+    hideBtn.onclick = () => fabRoot.classList.add('iat-hidden');
+
+    menu.appendChild(modeBtn);
+    menu.appendChild(retryBtn);
+    menu.appendChild(hideBtn);
+
+    fabMainBtn = document.createElement('button');
+    fabMainBtn.className = 'iat-fab-main';
+    fabMainBtn.title = '点击开启/关闭沉浸翻译 (Alt+T) · 可上下拖拽';
+
+    const badge = document.createElement('span');
+    badge.className = 'iat-fab-badge';
+    badge.textContent = '译';
+
+    fabStatusEl = document.createElement('span');
+    fabStatusEl.className = 'iat-fab-status';
+
+    fabMainBtn.appendChild(badge);
+    fabMainBtn.appendChild(fabStatusEl);
+
+    // Vertical drag + click detection
+    let dragging = false;
+    let dragged = false;
+    let startY = 0;
+    let startTop = 0;
+
+    fabMainBtn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      dragged = false;
+      startY = e.clientY;
+      startTop = fabRoot.getBoundingClientRect().top;
+      e.preventDefault();
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const dy = e.clientY - startY;
+      if (Math.abs(dy) > 4) dragged = true;
+      if (dragged) {
+        const nextTop = Math.min(window.innerHeight - 60, Math.max(20, startTop + dy));
+        fabRoot.style.top = `${nextTop}px`;
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+    });
+
+    fabMainBtn.addEventListener('click', (e) => {
+      if (dragged) {
+        dragged = false;
+        e.preventDefault();
+        return;
+      }
+      togglePageTranslation();
+    });
+
+    fabRoot.appendChild(menu);
+    fabRoot.appendChild(fabMainBtn);
+    document.body.appendChild(fabRoot);
+    syncFloatingButtonVisibility();
+  }
+
+  function syncFloatingButtonVisibility() {
+    if (!fabRoot) return;
+    fabRoot.classList.toggle('iat-hidden', !settings.showFloatingButton);
+  }
+
+  function applyVisualAttributes() {
+    document.documentElement.setAttribute('data-iat-theme', settings.theme || 'border');
+    document.documentElement.setAttribute('data-iat-display', settings.displayMode || 'bilingual');
+  }
+
+  // -------------------------------------------------------------------------
+  // Message Listener (from Popup & Background)
+  // -------------------------------------------------------------------------
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg?.type) return;
+
+    switch (msg.type) {
+      case 'TOGGLE_TRANSLATE':
+        togglePageTranslation();
+        sendResponse({ ok: true, isTranslating: isTranslatingPage });
+        break;
+
+      case 'START_TRANSLATE':
+        startPageTranslation();
+        sendResponse({ ok: true, isTranslating: isTranslatingPage });
+        break;
+
+      case 'STOP_TRANSLATE':
+        stopPageTranslation();
+        sendResponse({ ok: true, isTranslating: isTranslatingPage });
+        break;
+
+      case 'RETRANSLATE':
+        retranslatePage();
+        sendResponse({ ok: true, isTranslating: isTranslatingPage });
+        break;
+
+      case 'GET_PAGE_STATE':
+        sendResponse({
+          ok: true,
+          isTranslating: isTranslatingPage,
+          hostname: window.location.hostname,
+          translatedCount: Array.from(trackedBlocks.values()).filter((i) => i.status === 'done').length,
+          totalCount: trackedBlocks.size,
+        });
+        break;
+
+      case 'TRANSLATE_SELECTION_TEXT':
+        openSelectionPopover(msg.text || window.getSelection()?.toString() || '', window.innerWidth / 2 - 180, 120);
+        sendResponse({ ok: true });
+        break;
+
+      case 'SETTINGS_UPDATED': {
+        const prevStyle = settings.style;
+        const prevModel = settings.model;
+        settings = { ...settings, ...(msg.settings || {}) };
+        applyVisualAttributes();
+        syncFloatingButtonVisibility();
+        // If translation style or model changed while actively translating, offer smooth notice
+        if (isTranslatingPage && (prevStyle !== settings.style || prevModel !== settings.model)) {
+          showToast('翻译风格/模型已更新，点击「重新翻译」可应用到已译段落。');
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      default:
+        break;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Init
+  // -------------------------------------------------------------------------
+
+  async function init() {
+    const resp = await sendMessage({ type: 'GET_SETTINGS' });
+    if (resp?.ok && resp.settings) {
+      settings = { ...settings, ...resp.settings };
+    }
+    applyVisualAttributes();
+    createFloatingButton();
+
+    // Auto-translate if current domain is in user's autoDomains list
+    const host = window.location.hostname;
+    if (host && Array.isArray(settings.autoDomains) && settings.autoDomains.includes(host)) {
+      setTimeout(() => startPageTranslation(), 400);
+    }
+  }
+
+  init();
+})();

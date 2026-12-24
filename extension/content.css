@@ -1,0 +1,382 @@
+/* ==========================================================================
+   Immersive AI Translate — Content Styles
+   Designed to blend cleanly with both light and dark websites.
+   ========================================================================== */
+
+:root {
+  --iat-accent: #3b82f6;
+  --iat-accent-soft: rgba(59, 130, 246, 0.10);
+  --iat-accent-border: rgba(59, 130, 246, 0.45);
+  --iat-surface: rgba(255, 255, 255, 0.96);
+  --iat-surface-dark: rgba(24, 26, 32, 0.96);
+  --iat-text-dark: #111827;
+  --iat-text-light: #f3f4f6;
+  --iat-muted: #6b7280;
+  --iat-shadow: 0 10px 30px rgba(0, 0, 0, 0.16), 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+/* Inline translation block inserted directly inside target block */
+.iat-trans {
+  display: block !important;
+  margin-top: 0.35em !important;
+  margin-bottom: 0.15em !important;
+  font-style: normal;
+  font-weight: inherit;
+  letter-spacing: normal;
+  word-break: break-word;
+  white-space: pre-wrap;
+  line-height: 1.62;
+  transition: opacity 0.18s ease, background-color 0.18s ease;
+  color: inherit;
+}
+
+.iat-trans code.iat-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  font-size: 0.88em !important;
+  padding: 0.1em 0.35em !important;
+  border-radius: 4px !important;
+  background: rgba(127, 127, 127, 0.14) !important;
+  color: inherit !important;
+}
+
+/* Themes ------------------------------------------------------------------ */
+
+/* 1. Left border accent (Classic Immersive Translate) */
+html[data-iat-theme="border"] .iat-trans {
+  border-left: 3px solid var(--iat-accent-border) !important;
+  padding-left: 0.65em !important;
+  opacity: 0.92;
+}
+
+/* 2. Clean minimal */
+html[data-iat-theme="clean"] .iat-trans {
+  opacity: 0.86;
+}
+
+/* 3. Soft tinted highlight card */
+html[data-iat-theme="soft"] .iat-trans {
+  background: var(--iat-accent-soft) !important;
+  border-radius: 6px !important;
+  padding: 0.38em 0.65em !important;
+  opacity: 0.95;
+}
+
+/* 4. Subtle dashed underline */
+html[data-iat-theme="underline"] .iat-trans {
+  text-decoration: underline dashed var(--iat-accent-border) !important;
+  text-underline-offset: 4px !important;
+  opacity: 0.92;
+}
+
+/* Loading state ----------------------------------------------------------- */
+
+.iat-trans.iat-loading {
+  opacity: 0.6 !important;
+  font-size: 0.85em !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  margin-top: 0.3em !important;
+  border-left: none !important;
+  background: transparent !important;
+  padding-left: 0 !important;
+  text-decoration: none !important;
+}
+
+.iat-spinner {
+  width: 11px;
+  height: 11px;
+  border: 2px solid rgba(59, 130, 246, 0.25);
+  border-top-color: #3b82f6;
+  border-radius: 50%;
+  display: inline-block;
+  animation: iat-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes iat-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Error indicator inside block */
+.iat-trans.iat-error {
+  font-size: 0.82em !important;
+  color: #ef4444 !important;
+  opacity: 0.9 !important;
+  cursor: pointer;
+}
+
+/* Translation-Only Mode (preserves original DOM & event listeners!) ------- */
+
+html[data-iat-display="translationOnly"] [data-iat-translated="1"] {
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+
+html[data-iat-display="translationOnly"] [data-iat-translated="1"] > *:not(.iat-trans) {
+  display: none !important;
+}
+
+html[data-iat-display="translationOnly"] [data-iat-translated="1"] > .iat-trans {
+  font-size: var(--iat-fs, 16px) !important;
+  line-height: var(--iat-lh, 1.65) !important;
+  margin-top: 0 !important;
+  border-left: none !important;
+  padding-left: 0 !important;
+  opacity: 1 !important;
+}
+
+/* Alt/Option Hover Highlight ---------------------------------------------- */
+
+.iat-hover-target {
+  outline: 2px dashed rgba(59, 130, 246, 0.65) !important;
+  outline-offset: 3px !important;
+  border-radius: 4px;
+  cursor: pointer !important;
+}
+
+/* Floating Action Button (FAB) -------------------------------------------- */
+
+.iat-fab {
+  position: fixed !important;
+  right: 16px;
+  top: 56%;
+  z-index: 2147483644 !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif !important;
+  font-size: 13px !important;
+  user-select: none !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-end !important;
+  gap: 6px !important;
+}
+
+.iat-fab.iat-hidden {
+  display: none !important;
+}
+
+.iat-fab-main {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  height: 38px !important;
+  padding: 0 12px !important;
+  border-radius: 999px !important;
+  border: 1px solid rgba(148, 163, 184, 0.35) !important;
+  background: var(--iat-surface) !important;
+  color: var(--iat-text-dark) !important;
+  box-shadow: var(--iat-shadow) !important;
+  cursor: pointer !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease !important;
+}
+
+.iat-fab-main:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 12px 32px rgba(37, 99, 235, 0.22) !important;
+}
+
+.iat-fab-main.iat-active {
+  background: linear-gradient(135deg, #2563eb, #0ea5e9) !important;
+  color: #ffffff !important;
+  border-color: transparent !important;
+}
+
+.iat-fab-badge {
+  font-weight: 700 !important;
+  font-size: 13px !important;
+  line-height: 1 !important;
+}
+
+.iat-fab-status {
+  font-size: 11px !important;
+  opacity: 0.88 !important;
+  font-variant-numeric: tabular-nums !important;
+}
+
+.iat-fab-menu {
+  display: none !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+  padding: 6px !important;
+  border-radius: 12px !important;
+  border: 1px solid rgba(148, 163, 184, 0.3) !important;
+  background: var(--iat-surface) !important;
+  box-shadow: var(--iat-shadow) !important;
+  backdrop-filter: blur(12px) !important;
+  min-width: 126px !important;
+}
+
+.iat-fab:hover .iat-fab-menu {
+  display: flex !important;
+}
+
+.iat-fab-menu-btn {
+  all: unset;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 6px 10px !important;
+  border-radius: 8px !important;
+  font-size: 12px !important;
+  color: var(--iat-text-dark) !important;
+  cursor: pointer !important;
+  transition: background-color 0.12s ease !important;
+}
+
+.iat-fab-menu-btn:hover {
+  background: rgba(59, 130, 246, 0.12) !important;
+  color: #2563eb !important;
+}
+
+/* Selection Trigger & Popover --------------------------------------------- */
+
+.iat-sel-trigger {
+  position: fixed !important;
+  z-index: 2147483645 !important;
+  width: 30px !important;
+  height: 30px !important;
+  border-radius: 50% !important;
+  border: none !important;
+  background: linear-gradient(135deg, #2563eb, #0ea5e9) !important;
+  color: #ffffff !important;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35) !important;
+  transition: transform 0.12s ease !important;
+}
+
+.iat-sel-trigger:hover {
+  transform: scale(1.08);
+}
+
+.iat-popover {
+  position: fixed !important;
+  z-index: 2147483646 !important;
+  width: min(380px, calc(100vw - 24px)) !important;
+  max-height: 320px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  border-radius: 14px !important;
+  border: 1px solid rgba(148, 163, 184, 0.3) !important;
+  background: var(--iat-surface) !important;
+  color: var(--iat-text-dark) !important;
+  box-shadow: var(--iat-shadow) !important;
+  backdrop-filter: blur(16px) !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif !important;
+  overflow: hidden !important;
+}
+
+.iat-popover-header {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 9px 12px !important;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+}
+
+.iat-popover-actions {
+  display: flex !important;
+  gap: 6px !important;
+}
+
+.iat-popover-btn {
+  all: unset;
+  padding: 3px 8px !important;
+  border-radius: 6px !important;
+  font-size: 11px !important;
+  cursor: pointer !important;
+  color: var(--iat-muted) !important;
+  background: rgba(148, 163, 184, 0.14) !important;
+}
+
+.iat-popover-btn:hover {
+  background: rgba(59, 130, 246, 0.15) !important;
+  color: #2563eb !important;
+}
+
+.iat-popover-body {
+  padding: 12px 14px !important;
+  overflow-y: auto !important;
+  font-size: 13.5px !important;
+  line-height: 1.65 !important;
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+}
+
+.iat-popover-orig {
+  font-size: 12px !important;
+  color: var(--iat-muted) !important;
+  margin-bottom: 8px !important;
+  padding-bottom: 8px !important;
+  border-bottom: 1px dashed rgba(148, 163, 184, 0.3) !important;
+  max-height: 76px !important;
+  overflow-y: auto !important;
+}
+
+/* Toast Notification ------------------------------------------------------ */
+
+.iat-toast {
+  position: fixed !important;
+  top: 18px !important;
+  right: 18px !important;
+  z-index: 2147483647 !important;
+  max-width: 360px !important;
+  padding: 11px 15px !important;
+  border-radius: 12px !important;
+  background: #111827 !important;
+  color: #f9fafb !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif !important;
+  font-size: 13px !important;
+  line-height: 1.5 !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28) !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  animation: iat-fade-in 0.2s ease;
+}
+
+.iat-toast.iat-toast-error {
+  border-color: rgba(239, 68, 68, 0.6) !important;
+  background: #1f1215 !important;
+}
+
+@keyframes iat-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Dark Mode UI Adaptation ------------------------------------------------- */
+
+@media (prefers-color-scheme: dark) {
+  .iat-fab-main:not(.iat-active),
+  .iat-fab-menu,
+  .iat-popover {
+    background: var(--iat-surface-dark) !important;
+    color: var(--iat-text-light) !important;
+    border-color: rgba(148, 163, 184, 0.22) !important;
+  }
+
+  .iat-fab-menu-btn {
+    color: var(--iat-text-light) !important;
+  }
+
+  .iat-fab-menu-btn:hover {
+    background: rgba(59, 130, 246, 0.22) !important;
+    color: #93c5fd !important;
+  }
+}

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>沉浸 AI 翻译</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Logo" class="brand-icon" />
+        <div>
+          <h1 class="brand-title">沉浸 AI 翻译</h1>
+          <p class="brand-sub">本地 Antigravity · 免 API Key</p>
+        </div>
+      </div>
+      <button id="statusPill" class="status-pill status-checking" title="点击刷新本地服务状态">
+        <span class="status-dot"></span>
+        <span id="statusText">检测中…</span>
+      </button>
+    </header>
+
+    <!-- Offline / Auth Alert Banner -->
+    <section id="alertBanner" class="alert hidden">
+      <div class="alert-title" id="alertTitle">本地翻译服务未运行</div>
+      <p class="alert-desc" id="alertDesc">请在终端运行以下命令启动本地桥接服务：</p>
+      <div class="alert-cmd-row">
+        <code id="alertCmd" class="alert-cmd">./start.sh</code>
+        <button id="copyCmdBtn" class="btn-mini">复制</button>
+        <button id="recheckBtn" class="btn-mini btn-mini-primary">重试</button>
+      </div>
+    </section>
+
+    <!-- Main Action -->
+    <section class="hero-actions">
+      <button id="toggleBtn" class="btn-primary">
+        <span id="toggleBtnLabel">开始沉浸翻译</span>
+        <kbd class="kbd">Alt+T</kbd>
+      </button>
+      <button id="retranslateBtn" class="btn-icon hidden" title="重新扫描并翻译当前页面">↻</button>
+    </section>
+
+    <!-- Display Mode -->
+    <section class="card">
+      <div class="row-label">显示模式</div>
+      <div class="segmented" id="displayModeGroup">
+        <button class="seg-btn active" data-value="bilingual">双语对照</button>
+        <button class="seg-btn" data-value="translationOnly">仅看译文</button>
+      </div>
+
+      <div class="row-label mt-12">译文视觉样式</div>
+      <div class="theme-grid" id="themeGroup">
+        <button class="theme-chip active" data-value="border">左竖线</button>
+        <button class="theme-chip" data-value="clean">简洁无框</button>
+        <button class="theme-chip" data-value="soft">柔光底纹</button>
+        <button class="theme-chip" data-value="underline">虚线下划</button>
+      </div>
+    </section>
+
+    <!-- Style & Model -->
+    <section class="card">
+      <div class="field-row">
+        <label for="styleSelect">翻译风格</label>
+        <select id="styleSelect" class="select">
+          <option value="natural">流畅自然（通用）</option>
+          <option value="tech">技术文档（保留术语）</option>
+          <option value="academic">学术严谨</option>
+          <option value="casual">轻松口语</option>
+        </select>
+      </div>
+
+      <div class="field-row mt-10">
+        <label for="modelSelect">本地 AI 模型</label>
+        <select id="modelSelect" class="select">
+          <option value="default">默认（跟随当前 agy）</option>
+        </select>
+      </div>
+
+      <div class="field-row mt-10">
+        <label for="effortSelect">响应速度</label>
+        <select id="effortSelect" class="select">
+          <option value="low">极速（Low · 推荐）</option>
+          <option value="medium">均衡（Medium）</option>
+          <option value="high">深度（High）</option>
+        </select>
+      </div>
+    </section>
+
+    <!-- Quick Toggles -->
+    <section class="card">
+      <label class="toggle-row">
+        <span>显示页面悬浮球</span>
+        <input type="checkbox" id="showFloatingToggle" class="switch" />
+      </label>
+      <label class="toggle-row">
+        <span>按住 Option/Alt 点击单段翻译</span>
+        <input type="checkbox" id="hoverToggle" class="switch" />
+      </label>
+      <label class="toggle-row">
+        <span>划词翻译气泡</span>
+        <input type="checkbox" id="selectionToggle" class="switch" />
+      </label>
+      <label class="toggle-row" id="autoDomainRow">
+        <span id="autoDomainLabel">自动翻译当前网站</span>
+        <input type="checkbox" id="autoDomainToggle" class="switch" />
+      </label>
+    </section>
+
+    <!-- Advanced Settings -->
+    <details class="advanced">
+      <summary>高级设置与缓存</summary>
+      <div class="advanced-body">
+        <div class="field-col">
+          <label for="serverUrlInput">本地服务地址</label>
+          <div class="inline-input-row">
+            <input type="text" id="serverUrlInput" class="input" placeholder="http://127.0.0.1:17865" />
+            <button id="saveServerBtn" class="btn-mini btn-mini-primary">保存</button>
+          </div>
+        </div>
+
+        <div class="field-row mt-10">
+          <label for="batchSizeInput">每批段落数（2-12）</label>
+          <input type="number" id="batchSizeInput" class="input input-sm" min="2" max="12" value="6" />
+        </div>
+
+        <div class="footer-tools mt-10">
+          <button id="testTranslateBtn" class="btn-outline">测试翻译</button>
+          <button id="clearCacheBtn" class="btn-outline">清空缓存 (<span id="cacheCount">0</span>)</button>
+        </div>
+        <p id="testOutput" class="test-output hidden"></p>
+      </div>
+    </details>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

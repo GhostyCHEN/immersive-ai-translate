@@ -1,0 +1,222 @@
+/**
+ * Immersive AI Translate — Background Service Worker (Manifest V3)
+ *
+ * Proxies translation requests to the local Antigravity bridge server so HTTPS
+ * pages never hit Mixed Content / PNA / CSP restrictions.
+ */
+
+'use strict';
+
+const DEFAULT_SETTINGS = {
+  serverUrl: 'http://127.0.0.1:17865',
+  displayMode: 'bilingual', // 'bilingual' | 'translationOnly'
+  style: 'natural',         // 'natural' | 'tech' | 'academic' | 'casual'
+  theme: 'border',          // 'border' | 'clean' | 'soft' | 'underline'
+  model: 'default',         // 'default' or model name returned by `agy models`
+  effort: 'low',            // 'low' | 'medium' | 'high'
+  showFloatingButton: true,
+  hoverTranslate: true,
+  selectionTranslate: true,
+  batchSize: 6,
+  autoDomains: [],
+};
+
+async function getSettings() {
+  const stored = await chrome.storage.local.get('settings');
+  return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+}
+
+async function saveSettings(partial) {
+  const current = await getSettings();
+  const next = { ...current, ...partial };
+  await chrome.storage.local.set({ settings: next });
+
+  // Notify all tabs so live settings (theme, displayMode, floating button, etc.) apply immediately
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id && tab.url && /^https?:|^file:/i.test(tab.url)) {
+      chrome.tabs.sendMessage(tab.id, { type: 'SETTINGS_UPDATED', settings: next }).catch(() => {});
+    }
+  }
+  return next;
+}
+
+function normalizeServerUrl(url) {
+  return String(url || DEFAULT_SETTINGS.serverUrl).trim().replace(/\/+$/, '');
+}
+
+async function fetchJson(url, options = {}, timeoutMs = 95000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text };
+    }
+    if (!resp.ok) {
+      const err = new Error(data.error || `本地服务返回错误 (${resp.status})`);
+      err.code = data.code || `HTTP_${resp.status}`;
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const timeoutErr = new Error('连接本地翻译服务超时，请稍后重试。');
+      timeoutErr.code = 'TIMEOUT';
+      throw timeoutErr;
+    }
+    if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('NetworkError'))) {
+      const connErr = new Error('无法连接本地翻译服务，请先启动本地服务（Windows 运行 start.bat，macOS 运行 ./start.sh）。');
+      connErr.code = 'SERVER_UNREACHABLE';
+      throw connErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle & Context Menus
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'iat-toggle-page',
+      title: '沉浸 AI 翻译：翻译 / 恢复当前页面 (Alt+T)',
+      contexts: ['page', 'frame'],
+    });
+    chrome.contextMenus.create({
+      id: 'iat-translate-selection',
+      title: '沉浸 AI 翻译：翻译选中文本',
+      contexts: ['selection'],
+    });
+  });
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (!tab?.id) return;
+  if (info.menuItemId === 'iat-toggle-page') {
+    chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_TRANSLATE' }).catch(() => {});
+  } else if (info.menuItemId === 'iat-translate-selection') {
+    chrome.tabs
+      .sendMessage(tab.id, {
+        type: 'TRANSLATE_SELECTION_TEXT',
+        text: info.selectionText || '',
+      })
+      .catch(() => {});
+  }
+});
+
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command !== 'toggle-translate') return;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tab?.id) {
+    chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_TRANSLATE' }).catch(() => {});
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Message Router
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  (async () => {
+    switch (msg?.type) {
+      case 'GET_SETTINGS': {
+        const settings = await getSettings();
+        return { ok: true, settings };
+      }
+
+      case 'SAVE_SETTINGS': {
+        const settings = await saveSettings(msg.settings || {});
+        return { ok: true, settings };
+      }
+
+      case 'CHECK_HEALTH': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(msg.serverUrl || settings.serverUrl);
+        const query = msg.refresh ? '?refresh=1' : '';
+        const data = await fetchJson(`${baseUrl}/health${query}`, { method: 'GET' }, 10000);
+        return { ok: true, health: data };
+      }
+
+      case 'TRANSLATE_BATCH': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const data = await fetchJson(`${baseUrl}/translate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: msg.items,
+            targetLang: '简体中文',
+            style: msg.style || settings.style,
+            model: msg.model || settings.model,
+            effort: msg.effort || settings.effort,
+            contextTitle: msg.contextTitle || '',
+          }),
+        });
+        return { ok: true, results: data.results || [], durationMs: data.durationMs || 0 };
+      }
+
+      case 'TRANSLATE_SINGLE': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const data = await fetchJson(`${baseUrl}/translate/single`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: msg.text,
+            targetLang: '简体中文',
+            style: msg.style || settings.style,
+            model: msg.model || settings.model,
+            effort: msg.effort || settings.effort,
+            contextTitle: msg.contextTitle || '',
+          }),
+        });
+        return { ok: true, text: data.text || '', cached: Boolean(data.cached), durationMs: data.durationMs || 0 };
+      }
+
+      case 'CLEAR_CACHE': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const data = await fetchJson(`${baseUrl}/cache/clear`, { method: 'POST' }, 5000);
+        return { ok: true, ...data };
+      }
+
+      case 'UPDATE_BADGE': {
+        const tabId = sender.tab?.id;
+        if (tabId) {
+          const text = msg.text || '';
+          const color = msg.color || '#2563eb';
+          await chrome.action.setBadgeText({ tabId, text });
+          if (text) {
+            await chrome.action.setBadgeBackgroundColor({ tabId, color });
+          }
+        }
+        return { ok: true };
+      }
+
+      default:
+        return { ok: false, error: 'Unknown message type' };
+    }
+  })()
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err.message || '请求失败',
+        code: err.code || 'ERROR',
+      });
+    });
+
+  return true; // Keep message channel open for async sendResponse
+});

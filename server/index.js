@@ -1,0 +1,1094 @@
+#!/usr/bin/env node
+/**
+ * Immersive AI Translate — Local Bridge Server
+ *
+ * Bridges the Chrome Extension to the local Antigravity CLI (`agy`)
+ * without requiring any separate API keys.
+ *
+ * Zero external npm dependencies (uses Node.js built-ins only).
+ */
+
+'use strict';
+
+const http = require('node:http');
+const { spawn, execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 17865);
+const MAX_CONCURRENCY = Math.max(1, Number(process.env.MAX_CONCURRENCY || 1));
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 90000);
+const MAX_CACHE_ENTRIES = Number(process.env.MAX_CACHE_ENTRIES || 5000);
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+
+const IS_WIN = process.platform === 'win32';
+const WORKDIR = path.join(os.tmpdir(), 'immersive-ai-translate-workdir');
+const CACHE_DIR =
+  IS_WIN && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'immersive-ai-translate')
+    : path.join(os.homedir(), '.cache', 'immersive-ai-translate');
+const CACHE_FILE = path.join(CACHE_DIR, 'cache.json');
+
+fs.mkdirSync(WORKDIR, { recursive: true });
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+// ---------------------------------------------------------------------------
+// Locate `agy` (or fallback `gemini`) binary across macOS, Windows, and Linux
+// ---------------------------------------------------------------------------
+
+function fileExistsExecutable(filePath) {
+  try {
+    fs.accessSync(filePath, IS_WIN ? fs.constants.F_OK : fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findInPath(cmdName) {
+  try {
+    if (IS_WIN) {
+      const out = execFileSync('where.exe', [cmdName], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+      const lines = out
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      // Prefer native .exe over .cmd/.bat shims on Windows
+      const exe = lines.find((p) => /\.exe$/i.test(p));
+      return exe || lines[0] || '';
+    }
+    return execFileSync('/usr/bin/which', [cmdName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function resolveCliBinary() {
+  const candidates = [];
+  if (process.env.AGY_BIN) {
+    candidates.push({ name: 'agy', bin: process.env.AGY_BIN });
+  }
+  const home = os.homedir();
+
+  if (IS_WIN) {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    candidates.push(
+      { name: 'agy', bin: path.join(home, '.local', 'bin', 'agy.exe') },
+      { name: 'agy', bin: path.join(localAppData, 'Programs', 'Antigravity', 'agy.exe') },
+      { name: 'agy', bin: path.join(localAppData, 'Antigravity', 'bin', 'agy.exe') },
+      { name: 'agy', bin: path.join(localAppData, 'Antigravity', 'agy.exe') },
+      { name: 'agy', bin: path.join(home, '.antigravity', 'bin', 'agy.exe') },
+      { name: 'agy', bin: 'agy' },
+      { name: 'gemini', bin: path.join(appData, 'npm', 'gemini.cmd') },
+      { name: 'gemini', bin: 'gemini' }
+    );
+  } else {
+    candidates.push(
+      { name: 'agy', bin: path.join(home, '.local', 'bin', 'agy') },
+      { name: 'agy', bin: '/opt/homebrew/bin/agy' },
+      { name: 'agy', bin: '/usr/local/bin/agy' },
+      { name: 'agy', bin: 'agy' },
+      { name: 'gemini', bin: path.join(home, '.local', 'bin', 'gemini') },
+      { name: 'gemini', bin: '/opt/homebrew/bin/gemini' },
+      { name: 'gemini', bin: '/usr/local/bin/gemini' },
+      { name: 'gemini', bin: 'gemini' }
+    );
+  }
+
+  for (const item of candidates) {
+    if (item.bin.includes(path.sep) || item.bin.includes('/')) {
+      if (fileExistsExecutable(item.bin)) {
+        return item;
+      }
+    } else {
+      const found = findInPath(item.bin);
+      if (found) {
+        return { name: item.name, bin: found };
+      }
+    }
+  }
+  return null;
+}
+
+const CLI = resolveCliBinary();
+
+// ---------------------------------------------------------------------------
+// Auto-detect OS System Proxy (macOS scutil & Windows Internet Settings)
+// so `agy` matches the proxy used by Antigravity desktop app
+// ---------------------------------------------------------------------------
+
+function parseScutilProxy(output) {
+  const get = (key) => {
+    const m = output.match(new RegExp(`\\b${key}\\s*:\\s*([^\\n]+)`));
+    return m ? m[1].trim() : '';
+  };
+
+  const env = {};
+  if (get('HTTPSEnable') === '1' && get('HTTPSProxy') && get('HTTPSPort')) {
+    const url = `http://${get('HTTPSProxy')}:${get('HTTPSPort')}`;
+    env.HTTPS_PROXY = url;
+    env.https_proxy = url;
+  }
+  if (get('HTTPEnable') === '1' && get('HTTPProxy') && get('HTTPPort')) {
+    const url = `http://${get('HTTPProxy')}:${get('HTTPPort')}`;
+    env.HTTP_PROXY = url;
+    env.http_proxy = url;
+    if (!env.HTTPS_PROXY) {
+      env.HTTPS_PROXY = url;
+      env.https_proxy = url;
+    }
+  }
+  if (!env.HTTPS_PROXY && get('SOCKSEnable') === '1' && get('SOCKSProxy') && get('SOCKSPort')) {
+    const url = `socks5://${get('SOCKSProxy')}:${get('SOCKSPort')}`;
+    env.ALL_PROXY = url;
+    env.all_proxy = url;
+    env.HTTPS_PROXY = url;
+    env.https_proxy = url;
+  }
+  return env;
+}
+
+function normalizeProxyAddress(addr, defaultScheme = 'http') {
+  const cleaned = String(addr || '').trim();
+  if (!cleaned) return '';
+  if (/^[a-z0-9+.-]+:\/\//i.test(cleaned)) return cleaned;
+  return `${defaultScheme}://${cleaned}`;
+}
+
+function parseWindowsRegistryProxy(regOutput) {
+  const text = String(regOutput || '');
+  const enableMatch = text.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+  if (!enableMatch || parseInt(enableMatch[1], 16) !== 1) {
+    return {};
+  }
+
+  const serverMatch = text.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+  if (!serverMatch) return {};
+  const raw = serverMatch[1].trim();
+  if (!raw) return {};
+
+  const env = {};
+  if (raw.includes('=')) {
+    const pairs = raw.split(';').map((s) => s.trim()).filter(Boolean);
+    for (const pair of pairs) {
+      const idx = pair.indexOf('=');
+      if (idx <= 0) continue;
+      const proto = pair.slice(0, idx).trim().toLowerCase();
+      const val = pair.slice(idx + 1).trim();
+      if (!val) continue;
+      if (proto === 'https') {
+        const url = normalizeProxyAddress(val, 'http');
+        env.HTTPS_PROXY = url;
+        env.https_proxy = url;
+      } else if (proto === 'http') {
+        const url = normalizeProxyAddress(val, 'http');
+        env.HTTP_PROXY = url;
+        env.http_proxy = url;
+      } else if (proto === 'socks' || proto === 'socks5') {
+        const url = normalizeProxyAddress(val, 'socks5');
+        env.ALL_PROXY = url;
+        env.all_proxy = url;
+      }
+    }
+    if (!env.HTTPS_PROXY && env.HTTP_PROXY) {
+      env.HTTPS_PROXY = env.HTTP_PROXY;
+      env.https_proxy = env.HTTP_PROXY;
+    }
+    if (!env.HTTPS_PROXY && env.ALL_PROXY) {
+      env.HTTPS_PROXY = env.ALL_PROXY;
+      env.https_proxy = env.ALL_PROXY;
+    }
+  } else {
+    const url = normalizeProxyAddress(raw, 'http');
+    env.HTTP_PROXY = url;
+    env.http_proxy = url;
+    env.HTTPS_PROXY = url;
+    env.https_proxy = url;
+  }
+  return env;
+}
+
+function getProxyEnv() {
+  if (
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy
+  ) {
+    return {};
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('/usr/sbin/scutil', ['--proxy'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+      });
+      return parseScutilProxy(out);
+    } catch {
+      return {};
+    }
+  }
+  if (IS_WIN) {
+    try {
+      const out = execFileSync(
+        'reg.exe',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+          windowsHide: true,
+        }
+      );
+      return parseWindowsRegistryProxy(out);
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function buildChildEnv() {
+  return {
+    ...getProxyEnv(),
+    ...process.env,
+    NO_COLOR: '1',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Persistent LRU Cache
+// ---------------------------------------------------------------------------
+
+class TranslationCache {
+  constructor(maxSize, filePath) {
+    this.maxSize = maxSize;
+    this.filePath = filePath;
+    this.map = new Map();
+    this.dirty = false;
+    this.saveTimer = null;
+    this.load();
+  }
+
+  makeKey(text, targetLang, style, model) {
+    return crypto
+      .createHash('sha256')
+      .update(`${targetLang}|${style}|${model || 'default'}|${text}`)
+      .digest('hex')
+      .slice(0, 24);
+  }
+
+  get(key) {
+    if (!this.map.has(key)) return undefined;
+    const val = this.map.get(key);
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key, val) {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    }
+    this.map.set(key, val);
+    while (this.map.size > this.maxSize) {
+      const oldest = this.map.keys().next().value;
+      this.map.delete(oldest);
+    }
+    this.scheduleSave();
+  }
+
+  clear() {
+    this.map.clear();
+    this.dirty = true;
+    this.saveSync();
+  }
+
+  get size() {
+    return this.map.size;
+  }
+
+  load() {
+    try {
+      if (!fs.existsSync(this.filePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      if (Array.isArray(raw)) {
+        for (const [k, v] of raw.slice(-this.maxSize)) {
+          if (typeof k === 'string' && typeof v === 'string') {
+            this.map.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache file
+    }
+  }
+
+  scheduleSave() {
+    this.dirty = true;
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveSync();
+    }, 3000);
+  }
+
+  saveSync() {
+    if (!this.dirty) return;
+    this.dirty = false;
+    try {
+      const entries = Array.from(this.map.entries());
+      fs.writeFileSync(this.filePath, JSON.stringify(entries), 'utf8');
+    } catch {
+      // Best-effort persistence
+    }
+  }
+}
+
+const cache = new TranslationCache(MAX_CACHE_ENTRIES, CACHE_FILE);
+
+// ---------------------------------------------------------------------------
+// Concurrency Limiter & In-Flight Deduplication
+// ---------------------------------------------------------------------------
+
+let activeJobs = 0;
+const jobQueue = [];
+const inFlightItems = new Map();
+
+function runWithLimit(fn) {
+  return new Promise((resolve, reject) => {
+    const execute = () => {
+      activeJobs += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          activeJobs -= 1;
+          if (jobQueue.length > 0) {
+            const next = jobQueue.shift();
+            next();
+          }
+        });
+    };
+
+    if (activeJobs < MAX_CONCURRENCY) {
+      execute();
+    } else {
+      jobQueue.push(execute);
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Style Prompts
+// ---------------------------------------------------------------------------
+
+const STYLE_INSTRUCTIONS = {
+  natural:
+    '翻译成地道、流畅、自然易读的简体中文，准确传达原意与语气，不生硬直译。',
+  tech:
+    '翻译成专业清晰的技术文档风格简体中文。保留常见的英文专业术语、API 名称、命令行、库名与专有名词（如 React、Docker、Kubernetes、HTTP 等），必要时仅意译解释性内容。',
+  academic:
+    '翻译成严谨、客观、逻辑严密的学术论文风格简体中文，用词准确规范。',
+  casual:
+    '翻译成轻松、口语化、像中文母语者在社交平台交流一样自然的简体中文。',
+};
+
+function buildPrompt(items, options) {
+  const styleDesc =
+    STYLE_INSTRUCTIONS[options.style] || STYLE_INSTRUCTIONS.natural;
+  const targetLang = options.targetLang || '简体中文';
+  const contextLine = options.contextTitle
+    ? `当前网页标题（仅供理解语境，无需翻译标题本身）：${options.contextTitle.slice(0, 120)}`
+    : '';
+
+  const payloadObj = {};
+  for (const it of items) {
+    payloadObj[String(it.id)] = String(it.text);
+  }
+  const payloadJson = JSON.stringify(payloadObj, null, 2);
+
+  const fullPrompt = [
+    `你是一个专业网页沉浸式翻译引擎。请将下面待翻译 JSON 对象中的每一条文本翻译为${targetLang}。`,
+    styleDesc,
+    contextLine,
+    '严格要求：',
+    '1. 只输出一个合法的 JSON 对象，保持与输入完全相同的 key（id 字符串），value 为对应的简体中文译文（字符串）。',
+    '2. 不要输出任何解释、开场白、注释或 Markdown 代码块包裹，不要调用任何工具。',
+    '3. 保留文本中的占位符标记（如 [[0]]、[[1]] 等）、数字、URL 与变量名原样不变。',
+    '4. 如果某条本身已经是简体中文，原样返回该文本。',
+    '',
+    '<INPUT_JSON>',
+    payloadJson,
+    '</INPUT_JSON>',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  return { fullPrompt };
+}
+
+// ---------------------------------------------------------------------------
+// Invoke `agy` CLI
+// ---------------------------------------------------------------------------
+
+function detectAuthError(text) {
+  const lower = String(text || '').toLowerCase();
+  return (
+    lower.includes('please sign in') ||
+    lower.includes('authentication required') ||
+    lower.includes('not authenticated') ||
+    lower.includes('launch the cli without arguments to sign in') ||
+    lower.includes('login required')
+  );
+}
+
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+function invokeCli({ fullPrompt, model, effort }) {
+  return new Promise((resolve, reject) => {
+    if (!CLI) {
+      const err = new Error(
+        '未找到本地 agy（Antigravity CLI）或 gemini 命令，请确认已安装 agy。'
+      );
+      err.code = 'CLI_NOT_FOUND';
+      return reject(err);
+    }
+
+    const args = [];
+    if (CLI.name === 'agy') {
+      args.push('--disable-slash-commands', '--output-format', 'text');
+      if (effort && ['low', 'medium', 'high'].includes(effort)) {
+        args.push('--effort', effort);
+      } else {
+        args.push('--effort', 'low');
+      }
+      if (model && model !== 'default') {
+        args.push('--model', model);
+      }
+      // Pass the complete prompt directly via --print (does not rely on stdin piping)
+      args.push('--print', fullPrompt);
+    } else {
+      // Fallback for @google/gemini-cli
+      args.push('-p', fullPrompt);
+      if (model && model !== 'default') {
+        args.push('-m', model);
+      }
+    }
+
+    const isWinCmdShim = IS_WIN && /\.(cmd|bat)$/i.test(CLI.bin);
+    const child = spawn(CLI.bin, args, {
+      cwd: WORKDIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildChildEnv(),
+      windowsHide: true,
+      shell: isWinCmdShim,
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+      const err = new Error('本地 AI 翻译超时，请稍后重试或减小单批段落数。');
+      err.code = 'TIMEOUT';
+      reject(err);
+    }, REQUEST_TIMEOUT_MS);
+
+    const abortIfAuthRequired = () => {
+      if (settled) return;
+      if (detectAuthError(`${stdout}\n${stderr}`)) {
+        settled = true;
+        clearTimeout(timer);
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 1000).unref();
+        const err = new Error(
+          '本地 agy CLI 尚未登录。请先在终端执行一次 `agy` 完成 Google 账号登录授权，然后再使用翻译。'
+        );
+        err.code = 'AUTH_REQUIRED';
+        reject(err);
+      }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      abortIfAuthRequired();
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+      abortIfAuthRequired();
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      err.code = 'SPAWN_ERROR';
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+
+      const combined = `${stdout}\n${stderr}`;
+      if (detectAuthError(combined)) {
+        const err = new Error(
+          '本地 agy CLI 尚未登录。请先在终端执行一次 `agy` 完成 Google 账号登录授权，然后再使用翻译。'
+        );
+        err.code = 'AUTH_REQUIRED';
+        return reject(err);
+      }
+
+      if (code !== 0) {
+        const msg = (stderr || stdout || `CLI exited with code ${code}`).trim();
+        if (/EOF|connection reset|i\/o timeout|loadCodeAssist/i.test(msg)) {
+          const err = new Error(
+            '连接 Google 服务中断 (EOF)，请确认代理软件已开启系统代理 / TUN 模式，或在终端设置 HTTPS_PROXY。'
+          );
+          err.code = 'NETWORK_ERROR';
+          return reject(err);
+        }
+        const err = new Error(msg.slice(0, 400));
+        err.code = 'CLI_ERROR';
+        return reject(err);
+      }
+
+      resolve(stripAnsi(stdout).trim());
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Robust JSON Parser for LLM Output
+// ---------------------------------------------------------------------------
+
+function extractJsonObject(rawText) {
+  const cleaned = String(rawText || '').trim();
+  if (!cleaned) return null;
+
+  // 1. Direct parse
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // Continue
+  }
+
+  // 2. Markdown code fence ```json ... ```
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) {
+    try {
+      const parsed = JSON.parse(fenceMatch[1].trim());
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // Continue
+    }
+  }
+
+  // 3. First outermost { ... } or [ ... ]
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // Continue
+    }
+  }
+
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // Continue
+    }
+  }
+
+  return null;
+}
+
+function normalizeParsedTranslations(parsed, items) {
+  const map = new Map();
+  if (!parsed) return map;
+
+  if (Array.isArray(parsed)) {
+    for (let i = 0; i < parsed.length; i++) {
+      const entry = parsed[i];
+      if (typeof entry === 'string' && items[i]) {
+        map.set(String(items[i].id), entry);
+      } else if (entry && typeof entry === 'object') {
+        const id = entry.id !== undefined ? String(entry.id) : items[i] && String(items[i].id);
+        const text = entry.translation ?? entry.text ?? entry.zh ?? entry.result;
+        if (id && typeof text === 'string') {
+          map.set(id, text);
+        }
+      }
+    }
+  } else if (typeof parsed === 'object') {
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string') {
+        map.set(String(k), v);
+      } else if (v && typeof v === 'object') {
+        const text = v.translation ?? v.text ?? v.zh ?? v.result;
+        if (typeof text === 'string') {
+          map.set(String(k), text);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+// ---------------------------------------------------------------------------
+// Core Translation Orchestrator
+// ---------------------------------------------------------------------------
+
+async function translateBatch(items, options) {
+  const start = Date.now();
+  const targetLang = options.targetLang || '简体中文';
+  const style = options.style || 'natural';
+  const model = options.model || 'default';
+  const effort = options.effort || 'low';
+  const contextTitle = options.contextTitle || '';
+
+  const results = new Array(items.length);
+  const missing = [];
+  const pendingPromises = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const id = String(item.id ?? i);
+    const text = String(item.text ?? '').trim();
+
+    if (!text) {
+      results[i] = { id, text: '', cached: true };
+      continue;
+    }
+
+    const key = cache.makeKey(text, targetLang, style, model);
+    const cachedVal = cache.get(key);
+    if (cachedVal !== undefined) {
+      results[i] = { id, text: cachedVal, cached: true };
+      continue;
+    }
+
+    if (inFlightItems.has(key)) {
+      const idx = i;
+      pendingPromises.push(
+        inFlightItems.get(key).then((translated) => {
+          results[idx] = { id, text: translated, cached: true };
+        })
+      );
+      continue;
+    }
+
+    missing.push({ index: i, id, text, key });
+  }
+
+  if (missing.length > 0) {
+    // Register in-flight resolvers for deduplication
+    const resolvers = new Map();
+    for (const m of missing) {
+      let resFn;
+      let rejFn;
+      const p = new Promise((r, j) => {
+        resFn = r;
+        rejFn = j;
+      });
+      inFlightItems.set(m.key, p);
+      resolvers.set(m.key, { resolve: resFn, reject: rejFn });
+    }
+
+    try {
+      const { translatedMap, rawOutput } = await runWithLimit(async () => {
+        const { fullPrompt } = buildPrompt(missing, {
+          targetLang,
+          style,
+          contextTitle,
+        });
+        const raw = await invokeCli({ fullPrompt, model, effort });
+        const parsed = extractJsonObject(raw);
+        const map = normalizeParsedTranslations(parsed, missing);
+
+        // If single item and model returned plain text without JSON wrapper, accept it directly
+        if (map.size === 0 && missing.length === 1 && raw) {
+          map.set(missing[0].id, raw.replace(/^```[\s\S]*?\n|```$/g, '').trim());
+        }
+        return { translatedMap: map, rawOutput: raw };
+      });
+
+      if (translatedMap.size === 0) {
+        const preview = String(rawOutput || '(空输出)').replace(/\s+/g, ' ').slice(0, 180);
+        console.error(`[parse-error] agy 未返回预期译文 JSON，原始输出: ${preview}`);
+        const err = new Error(`AI 返回内容未能解析为译文：${preview}`);
+        err.code = 'PARSE_ERROR';
+        throw err;
+      }
+
+      let matchedCount = 0;
+      for (const m of missing) {
+        const translated = translatedMap.get(m.id);
+        if (typeof translated === 'string' && translated.length > 0) {
+          matchedCount += 1;
+          cache.set(m.key, translated);
+          results[m.index] = { id: m.id, text: translated, cached: false };
+          resolvers.get(m.key).resolve(translated);
+        } else {
+          results[m.index] = { id: m.id, text: '', cached: false, missing: true };
+          resolvers.get(m.key).resolve('');
+        }
+        inFlightItems.delete(m.key);
+      }
+
+      console.log(
+        `[translate] 请求=${items.length} 命中缓存=${items.length - missing.length} 新译=${matchedCount}/${missing.length} 耗时=${Date.now() - start}ms`
+      );
+    } catch (err) {
+      for (const m of missing) {
+        inFlightItems.delete(m.key);
+        resolvers.get(m.key).reject(err);
+      }
+      throw err;
+    }
+  }
+
+  if (pendingPromises.length > 0) {
+    await Promise.all(pendingPromises);
+  }
+
+  return {
+    results,
+    durationMs: Date.now() - start,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Models Discovery (cached for 5 minutes)
+// ---------------------------------------------------------------------------
+
+let modelsCache = {
+  checkedAt: 0,
+  authenticated: null,
+  models: [],
+  rawMessage: '',
+};
+
+function checkModelsAndAuth(force = false) {
+  const now = Date.now();
+  if (!force && now - modelsCache.checkedAt < 5 * 60 * 1000 && modelsCache.checkedAt > 0) {
+    return Promise.resolve(modelsCache);
+  }
+
+  return new Promise((resolve) => {
+    if (!CLI || CLI.name !== 'agy') {
+      modelsCache = {
+        checkedAt: now,
+        authenticated: CLI ? true : false,
+        models: [],
+        rawMessage: CLI ? `Using ${CLI.name}` : 'CLI not found',
+      };
+      return resolve(modelsCache);
+    }
+
+    const isWinCmdShim = IS_WIN && /\.(cmd|bat)$/i.test(CLI.bin);
+    const child = spawn(CLI.bin, ['models'], {
+      cwd: WORKDIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildChildEnv(),
+      windowsHide: true,
+      shell: isWinCmdShim,
+    });
+
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+    }, 8000);
+
+    child.stdout.on('data', (c) => (out += c.toString('utf8')));
+    child.stderr.on('data', (c) => (err += c.toString('utf8')));
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const combined = `${out}\n${err}`.trim();
+      if (detectAuthError(combined)) {
+        modelsCache = {
+          checkedAt: now,
+          authenticated: false,
+          models: [],
+          rawMessage: '尚未登录 agy CLI，请在终端执行 `agy` 完成登录。',
+        };
+        return resolve(modelsCache);
+      }
+
+      const models = [];
+      if (code === 0) {
+        const lines = out.split(/\r?\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          if (/^(available|model|name|---|===)/i.test(line)) continue;
+          const cleaned = line.replace(/^[*•\-\s]+/, '').trim();
+          const token = cleaned.split(/\s{2,}|\t/)[0]?.trim();
+          if (token && token.length >= 2 && token.length <= 80 && !token.includes(':')) {
+            if (!models.includes(token)) models.push(token);
+          }
+        }
+      }
+
+      modelsCache = {
+        checkedAt: now,
+        authenticated: code === 0,
+        models,
+        rawMessage: code === 0 ? 'ok' : combined.slice(0, 200),
+      };
+      resolve(modelsCache);
+    });
+
+    child.on('error', () => {
+      clearTimeout(timer);
+      modelsCache = {
+        checkedAt: now,
+        authenticated: false,
+        models: [],
+        rawMessage: '无法执行 agy 命令',
+      };
+      resolve(modelsCache);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Helpers
+// ---------------------------------------------------------------------------
+
+function setCorsHeaders(req, res) {
+  const origin = req.headers.origin || '*';
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Vary', 'Origin');
+}
+
+function sendJson(res, statusCode, body) {
+  const json = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(json),
+  });
+  res.end(json);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        const err = new Error('Payload too large');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        const err = new Error('Invalid JSON body');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Server
+// ---------------------------------------------------------------------------
+
+async function handleRequest(req, res) {
+  setCorsHeaders(req, res);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const urlObj = new URL(req.url, `http://${HOST}:${PORT}`);
+  const pathname = urlObj.pathname;
+
+  try {
+    if (req.method === 'GET' && pathname === '/health') {
+      const forceCheck = urlObj.searchParams.get('refresh') === '1';
+      const authInfo = await checkModelsAndAuth(forceCheck);
+      return sendJson(res, 200, {
+        ok: Boolean(CLI),
+        engine: CLI ? CLI.name : null,
+        binaryPath: CLI ? CLI.bin : null,
+        authenticated: authInfo.authenticated,
+        authMessage: authInfo.rawMessage,
+        models: authInfo.models,
+        cacheSize: cache.size,
+        activeJobs,
+        queuedJobs: jobQueue.length,
+        maxConcurrency: MAX_CONCURRENCY,
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/translate') {
+      const body = await readJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (items.length === 0) {
+        return sendJson(res, 400, { error: 'Missing items array' });
+      }
+      if (items.length > 30) {
+        return sendJson(res, 400, { error: 'Too many items in one batch (max 30)' });
+      }
+
+      const data = await translateBatch(items, {
+        targetLang: body.targetLang || '简体中文',
+        style: body.style || 'natural',
+        model: body.model || 'default',
+        effort: body.effort || 'low',
+        contextTitle: body.contextTitle || '',
+      });
+      return sendJson(res, 200, data);
+    }
+
+    if (req.method === 'POST' && pathname === '/translate/single') {
+      const body = await readJsonBody(req);
+      const text = String(body.text || '').trim();
+      if (!text) {
+        return sendJson(res, 400, { error: 'Missing text' });
+      }
+      const data = await translateBatch([{ id: '0', text }], {
+        targetLang: body.targetLang || '简体中文',
+        style: body.style || 'natural',
+        model: body.model || 'default',
+        effort: body.effort || 'low',
+        contextTitle: body.contextTitle || '',
+      });
+      return sendJson(res, 200, {
+        text: data.results[0]?.text || '',
+        cached: Boolean(data.results[0]?.cached),
+        durationMs: data.durationMs,
+      });
+    }
+
+    if (req.method === 'POST' && pathname === '/cache/clear') {
+      cache.clear();
+      return sendJson(res, 200, { ok: true, cacheSize: cache.size });
+    }
+
+    sendJson(res, 404, { error: 'Not found' });
+  } catch (err) {
+    const status =
+      err.statusCode ||
+      (err.code === 'AUTH_REQUIRED'
+        ? 401
+        : err.code === 'CLI_NOT_FOUND'
+          ? 503
+          : err.code === 'TIMEOUT'
+            ? 504
+            : 500);
+    console.error(`[error] ${req.method} ${pathname}:`, err.code || '', err.message);
+    sendJson(res, status, {
+      error: err.message || 'Internal server error',
+      code: err.code || 'INTERNAL_ERROR',
+    });
+  }
+}
+
+const server = http.createServer(handleRequest);
+
+// Graceful shutdown
+function shutdown() {
+  cache.saveSync();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+
+if (require.main === module) {
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  server.listen(PORT, HOST, async () => {
+    const detectedProxy =
+      process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy ||
+      getProxyEnv().HTTPS_PROXY ||
+      '未检测到（直连或 TUN 模式）';
+    console.log('');
+    console.log('======================================================');
+    console.log('  Immersive AI Translate · 本地桥接服务已启动');
+    console.log('======================================================');
+    console.log(`  服务地址 : http://${HOST}:${PORT}`);
+    console.log(`  AI 引擎  : ${CLI ? `${CLI.name} (${CLI.bin})` : '未检测到 agy / gemini CLI!'}`);
+    console.log(`  网络代理 : ${detectedProxy}`);
+    console.log(`  并发上限 : ${MAX_CONCURRENCY}`);
+    console.log(`  本地缓存 : ${cache.size} 条 (${CACHE_FILE})`);
+    console.log('------------------------------------------------------');
+
+    const status = await checkModelsAndAuth(true);
+    if (status.authenticated === false) {
+      console.log('  [提示] 检测到 agy 尚未登录授权！');
+      console.log('  请新开终端运行一次 `agy` 完成登录，之后即可免 Key 翻译。');
+    } else if (status.authenticated === true) {
+      console.log('  [就绪] 已通过本地 agy 授权，可在 Chrome 中直接使用！');
+      if (status.models.length > 0) {
+        console.log(`  [模型] 检测到可用模型: ${status.models.slice(0, 6).join(', ')}`);
+      }
+    }
+    console.log('======================================================');
+    console.log('');
+  });
+} else {
+  module.exports = {
+    handleRequest,
+    extractJsonObject,
+    normalizeParsedTranslations,
+    parseScutilProxy,
+    parseWindowsRegistryProxy,
+    translateBatch,
+    cache,
+  };
+}
