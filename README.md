@@ -32,34 +32,42 @@
 
 ### macOS / Linux 启动步骤
 
-```bash
-git clone <你的仓库地址>
-cd immersive-ai-translate
-./start.sh
-```
-
-> 可选：配置 macOS 后台开机自启（无需每次开终端）：
-> ```bash
-> ./install-launchagent.sh
-> ```
+1. **拉取仓库**：
+   ```bash
+   git clone https://github.com/GhostyCHEN/immersive-ai-translate.git
+   cd immersive-ai-translate
+   ```
+2. **启动本地翻译服务**（默认监听 `http://127.0.0.1:17865`）：
+   - 临时使用：`./start.sh`（或 `npm start`）
+   - 后台开机自启（无需每次开终端）：
+     ```bash
+     ./install-launchagent.sh
+     ```
+3. **加载浏览器插件**（见下方「在 Chrome / Edge 中安装插件」）。
 
 ---
 
-### Windows 启动步骤
+### Windows 接入步骤（3 步上手）
 
-1. 克隆或下载仓库到本地任意目录（例如 `D:\immersive-ai-translate`）。
-2. 双击目录里的 **`start.bat`**（或在 PowerShell 中运行 `.\start.ps1` / `npm start`）。
-3. 看到控制台输出 **`[就绪] 已通过本地 agy 授权`** 即表示服务已启动（监听 `http://127.0.0.1:17865`）。
-
-> 可选：配置 Windows 后台静默开机自启（无黑框窗口常驻）：
-> 在 PowerShell 中进入项目目录运行：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\install-startup-windows.ps1
-> ```
-> 如需取消自启并停止后台服务：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\uninstall-startup-windows.ps1
-> ```
+1. **拉取仓库**（需已安装 Node.js >= 18 且终端已登录过 `agy`）：
+   ```powershell
+   git clone https://github.com/GhostyCHEN/immersive-ai-translate.git
+   cd immersive-ai-translate
+   ```
+2. **启动本地翻译服务**（默认监听 `http://127.0.0.1:17865`）：
+   - 临时使用：直接双击目录里的 **`start.bat`**（或在 PowerShell 运行 `.\start.ps1` / `npm start`），看到控制台输出 **`[就绪] 已通过本地 agy 授权`** 即表示成功。
+   - 后台静默开机自启（无黑框窗口常驻）：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\install-startup-windows.ps1
+     ```
+   - 如需取消自启并停止后台服务：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\uninstall-startup-windows.ps1
+     ```
+3. **加载浏览器插件**：
+   - 在 Chrome (`chrome://extensions/`) 或 Edge (`edge://extensions/`) 开启 **开发者模式（Developer mode）**
+   - 点击 **加载已解压的扩展程序（Load unpacked）**，选中项目里的 **`extension`** 文件夹
+   - 打开任意外语网页，按 **`Alt + T`** 或点击页面右侧悬浮球 **「译」** 即可开始沉浸式双语翻译。
 
 ---
 
