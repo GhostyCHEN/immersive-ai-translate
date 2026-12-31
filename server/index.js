@@ -503,12 +503,20 @@ function invokeCli({ fullPrompt, model, effort }) {
     const args = [];
     if (CLI.name === 'agy') {
       args.push('--disable-slash-commands', '--output-format', 'text');
-      if (effort && ['low', 'medium', 'high'].includes(effort)) {
-        args.push('--effort', effort);
-      } else {
-        args.push('--effort', 'low');
+      const hasExplicitModel = Boolean(model && model !== 'default');
+      // `agy` model IDs like `gemini-helium-high` / `gemini-helium-low` already bake
+      // the effort level into the model name and conflict with a separate `--effort` flag.
+      const modelHasEmbeddedEffort =
+        hasExplicitModel && /(?:[-_\s(])(low|medium|high|xhigh)\)?$/i.test(model);
+
+      if (!modelHasEmbeddedEffort) {
+        if (effort && ['low', 'medium', 'high'].includes(effort)) {
+          args.push('--effort', effort);
+        } else {
+          args.push('--effort', 'low');
+        }
       }
-      if (model && model !== 'default') {
+      if (hasExplicitModel) {
         args.push('--model', model);
       }
       // Pass the complete prompt directly via --print (does not rely on stdin piping)
@@ -714,7 +722,18 @@ const stats = {
 
 function pickFastModel(models) {
   if (!Array.isArray(models) || models.length === 0) return '';
-  for (const re of [/helium/i, /hydrogen/i, /flash/i]) {
+  const preferences = [
+    /helium.*low/i,
+    /helium.*medium/i,
+    /^((?!high|xhigh).)*helium/i,
+    /hydrogen.*low/i,
+    /hydrogen.*medium/i,
+    /^((?!high|xhigh).)*hydrogen/i,
+    /helium/i,
+    /hydrogen/i,
+    /flash/i,
+  ];
+  for (const re of preferences) {
     const found = models.find((m) => re.test(m));
     if (found) return found;
   }
