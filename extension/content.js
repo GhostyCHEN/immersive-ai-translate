@@ -37,8 +37,17 @@
   ]);
 
   const LEAF_CONTAINER_TAGS = new Set([
-    'DIV', 'ARTICLE', 'SECTION', 'MAIN', 'HEADER', 'SPAN',
+    'DIV', 'SPAN',
   ]);
+
+  const SEMANTIC_BLOCK_SELECTOR = [
+    'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'li', 'ul', 'ol', 'blockquote', 'pre',
+    'table', 'thead', 'tbody', 'tr', 'td', 'th',
+    'dl', 'dt', 'dd', 'figure', 'figcaption',
+    'details', 'summary', 'main', 'header', 'footer',
+    'nav', 'aside', 'article', 'section', 'form', 'hr',
+  ].join(',');
 
   let settings = {
     serverUrl: 'http://127.0.0.1:17865',
@@ -334,14 +343,19 @@
   }
 
   function hasBlockChildWithText(el) {
+    // 1. Check any semantic block descendant (e.g. <div id="__next"><main><p>...</p></main></div>)
+    const semanticBlocks = el.querySelectorAll(SEMANTIC_BLOCK_SELECTOR);
+    for (const desc of semanticBlocks) {
+      if (isIgnoredElement(desc)) continue;
+      if ((desc.textContent || '').trim().length >= 3) return true;
+    }
+
+    // 2. Check direct/nested layout container divs (React/Tailwind apps using nested <div>s)
     for (const child of el.children) {
       if (isIgnoredElement(child)) continue;
-      if (BLOCK_CANDIDATE_TAGS.has(child.tagName)) {
-        if ((child.textContent || '').trim().length >= 3) return true;
-      }
-      if (child.tagName === 'DIV' || child.tagName === 'SECTION' || child.tagName === 'ARTICLE') {
+      if (child.tagName === 'DIV' || child.tagName === 'SECTION' || child.tagName === 'ARTICLE' || child.tagName === 'MAIN' || child.tagName === 'HEADER') {
         const display = window.getComputedStyle(child).display;
-        if (display === 'block' || display === 'flex' || display === 'grid' || display === 'list-item') {
+        if (display === 'block' || display === 'flex' || display === 'grid' || display === 'list-item' || display === 'table') {
           if ((child.textContent || '').trim().length >= 3) return true;
         }
       }
@@ -374,12 +388,14 @@
 
     if (LEAF_CONTAINER_TAGS.has(tag)) {
       if (tag === 'SPAN') {
-        // Only treat block-level spans or standalone text spans with substantial text
+        // Only treat block-level spans as standalone blocks
         const display = window.getComputedStyle(el).display;
         if (display === 'inline') return false;
       }
+      // Never pick any container that wraps semantic blocks or layout child divs
       if (hasBlockChildWithText(el)) return false;
-      if (!hasDirectTextContent(el) && el.children.length > 4) return false;
+      // Require either direct text or compact inline-only children
+      if (!hasDirectTextContent(el) && el.children.length > 6) return false;
       return true;
     }
 
