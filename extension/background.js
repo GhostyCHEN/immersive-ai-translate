@@ -153,6 +153,29 @@ async function saveSettings(partial) {
   return next;
 }
 
+function resolveEffectiveStyle(configuredStyle, hostname) {
+  if (configuredStyle && configuredStyle !== 'auto') return configuredStyle;
+  const host = String(hostname || '').toLowerCase();
+  if (!host) return 'natural';
+  if (
+    /(github\.com|gitlab\.com|stackoverflow\.com|stackexchange\.com|developer\.mozilla\.org|npmjs\.com|pypi\.org|pkg\.go\.dev|rust-lang\.org|kubernetes\.io|docker\.com|vercel\.com|cloudflare\.com|openai\.com|anthropic\.com|ai\.google\.dev)/i.test(host) ||
+    /^(docs|dev|developer|api|learn|reference)\./i.test(host)
+  ) {
+    return 'tech';
+  }
+  if (
+    /(arxiv\.org|nature\.com|science\.org|ieee\.org|acm\.org|springer\.com|sciencedirect\.com|openreview\.net|wikipedia\.org|scholar\.google|pubmed\.)/i.test(host)
+  ) {
+    return 'academic';
+  }
+  if (
+    /(x\.com|twitter\.com|reddit\.com|news\.ycombinator\.com|producthunt\.com|substack\.com|threads\.net|youtube\.com)/i.test(host)
+  ) {
+    return 'casual';
+  }
+  return 'natural';
+}
+
 function normalizeServerUrl(url) {
   return String(url || DEFAULT_SETTINGS.serverUrl).trim().replace(/\/+$/, '');
 }
@@ -335,13 +358,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'TRANSLATE_BATCH': {
         const settings = await getSettings();
         const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const host = msg.hostname || (sender.tab?.url ? new URL(sender.tab.url).hostname : '');
+        const resolvedStyle = resolveEffectiveStyle(msg.style || settings.style, host);
         const data = await fetchJsonWithAutoStart(baseUrl, '/translate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             items: msg.items,
             targetLang: msg.targetLang || '简体中文',
-            style: msg.style || settings.style,
+            style: resolvedStyle,
             model: msg.model || settings.model,
             effort: msg.effort || settings.effort,
             contextTitle: msg.contextTitle || '',
@@ -354,13 +379,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'TRANSLATE_SINGLE': {
         const settings = await getSettings();
         const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const host = msg.hostname || (sender.tab?.url ? new URL(sender.tab.url).hostname : '');
+        const resolvedStyle = resolveEffectiveStyle(msg.style || settings.style, host);
         const data = await fetchJsonWithAutoStart(baseUrl, '/translate/single', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: msg.text,
             targetLang: msg.targetLang || '简体中文',
-            style: msg.style || settings.style,
+            style: resolvedStyle,
             model: msg.model || settings.model,
             effort: msg.effort || settings.effort,
             contextTitle: msg.contextTitle || '',

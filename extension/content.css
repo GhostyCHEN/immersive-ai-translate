@@ -1146,6 +1146,49 @@ mark.iat-vocab-hl.iat-vocab-spotlight {
   color: var(--iat-muted) !important;
 }
 
+/* Side Drawer Export Footer (v1.8.0) -------------------------------------- */
+
+.iat-drawer-footer {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 8px 12px !important;
+  border-top: 1px solid rgba(148, 163, 184, 0.2) !important;
+}
+
+.iat-drawer-foot-btn {
+  all: unset;
+  flex: 1 !important;
+  text-align: center !important;
+  height: 28px !important;
+  padding: 0 8px !important;
+  border-radius: 7px !important;
+  border: 1px solid rgba(148, 163, 184, 0.28) !important;
+  background: rgba(148, 163, 184, 0.08) !important;
+  color: inherit !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  cursor: pointer !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  transition: border-color 0.12s ease, color 0.12s ease !important;
+}
+
+.iat-drawer-foot-btn:hover {
+  border-color: #3b82f6 !important;
+  color: #2563eb !important;
+}
+
+.iat-drawer-foot-btn.iat-foot-danger {
+  flex: 0 0 auto !important;
+}
+
+.iat-drawer-foot-btn.iat-foot-danger:hover {
+  border-color: #ef4444 !important;
+  color: #ef4444 !important;
+}
+
 @keyframes iat-card-flash {
   0% { border-color: #3b82f6 !important; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28); }
   100% { border-color: rgba(148, 163, 184, 0.24) !important; box-shadow: none; }

@@ -1497,6 +1497,7 @@
   let drawerExtractBtn = null;
   let drawerSummaryEl = null;
   let drawerSearchInput = null;
+  let drawerClearPageBtn = null;
   const jumpCursorMap = new Map();
 
   // -------------------------------------------------------------------------
@@ -1866,6 +1867,9 @@
         drawerSummaryEl.textContent = `📖 导读：${pageSummary}`;
       }
     }
+    if (drawerClearPageBtn) {
+      drawerClearPageBtn.classList.toggle('iat-hidden', drawerTab !== 'page' || pageVocab.length === 0);
+    }
 
     if (drawerTab === 'review') {
       renderFlashcardReview(dueWords);
@@ -2202,6 +2206,74 @@
     drawerListEl.appendChild(card);
   }
 
+  function formatCsvCell(val) {
+    return `"${String(val || '').replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+  }
+
+  function exportActiveDrawerMarkdown() {
+    const list = drawerTab === 'page' ? pageVocab : globalWordbook;
+    if (list.length === 0) {
+      showToast('当前列表为空，暂无可导出的生词。');
+      return;
+    }
+    const headerLines =
+      drawerTab === 'page'
+        ? [
+            `# ${document.title || '网页阅读生词笔记'}`,
+            `> 原文链接：${window.location.href}`,
+            pageSummary ? `> 📖 导读：${pageSummary}` : '',
+            '',
+          ].filter((l) => l !== '')
+        : ['# 英语总生词本', ''];
+
+    const body = list.map((it) => {
+      const lines = [
+        `## ${it.word} ${it.phonetic ? `\`${it.phonetic}\`` : ''} ${it.pos || ''}`.trim(),
+        `- **释义**：${it.meaning || ''}`,
+      ];
+      if (it.memoryTip) lines.push(`- **助记**：${it.memoryTip}`);
+      if (it.contextSentence) lines.push(`- **原句**：> ${it.contextSentence}`);
+      return lines.join('\n');
+    });
+
+    const md = [...headerLines, ...body].join('\n\n');
+    navigator.clipboard
+      .writeText(md)
+      .then(() => showToast(`已复制 ${list.length} 条生词 Markdown 笔记到剪贴板！`))
+      .catch(() => showToast('复制失败，请检查浏览器剪贴板权限。', true));
+  }
+
+  function exportActiveDrawerAnkiCsv() {
+    const list = drawerTab === 'page' ? pageVocab : globalWordbook;
+    if (list.length === 0) {
+      showToast('当前列表为空，暂无可导出的生词。');
+      return;
+    }
+    const rows = [
+      ['Front', 'Back', 'Context', 'Source'].map(formatCsvCell).join(','),
+      ...list.map((it) => {
+        const front = it.phonetic ? `${it.word} ${it.phonetic}` : it.word;
+        const back = [
+          it.pos ? `${it.pos} ${it.meaning}` : it.meaning,
+          it.memoryTip ? `助记：${it.memoryTip}` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        return [front, back, it.contextSentence || '', it.sourceTitle || document.title || '']
+          .map(formatCsvCell)
+          .join(',');
+      }),
+    ];
+    const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vocab-${drawerTab}-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已导出 ${list.length} 条 Anki CSV 词卡！`);
+  }
+
   function createVocabDrawer() {
     if (drawerEl || !document.body) return;
 
@@ -2342,11 +2414,47 @@
     drawerListEl = document.createElement('div');
     drawerListEl.className = 'iat-drawer-list';
 
+    // Sticky Footer Export Bar (v1.8.0)
+    const footer = document.createElement('div');
+    footer.className = 'iat-drawer-footer';
+
+    const mdBtn = document.createElement('button');
+    mdBtn.className = 'iat-drawer-foot-btn';
+    mdBtn.textContent = '📋 复制 MD';
+    mdBtn.title = '复制当前列表的 Markdown 阅读生词笔记';
+    mdBtn.onclick = () => exportActiveDrawerMarkdown();
+
+    const csvBtn = document.createElement('button');
+    csvBtn.className = 'iat-drawer-foot-btn';
+    csvBtn.textContent = '⬇ Anki CSV';
+    csvBtn.title = '导出当前列表为 Anki CSV 词卡';
+    csvBtn.onclick = () => exportActiveDrawerAnkiCsv();
+
+    drawerClearPageBtn = document.createElement('button');
+    drawerClearPageBtn.className = 'iat-drawer-foot-btn iat-foot-danger iat-hidden';
+    drawerClearPageBtn.textContent = '清空本页';
+    drawerClearPageBtn.onclick = () => {
+      pageVocab = [];
+      pageSummary = '';
+      try {
+        sessionStorage.removeItem(PAGE_VOCAB_STORAGE_KEY);
+        sessionStorage.removeItem(PAGE_SUMMARY_STORAGE_KEY);
+      } catch {}
+      renderVocabDrawer();
+      scheduleVocabHighlight();
+      showToast('已清空本页临时生词记录');
+    };
+
+    footer.appendChild(mdBtn);
+    footer.appendChild(csvBtn);
+    footer.appendChild(drawerClearPageBtn);
+
     drawerEl.appendChild(header);
     drawerEl.appendChild(tabs);
     drawerEl.appendChild(searchWrap);
     drawerEl.appendChild(drawerSummaryEl);
     drawerEl.appendChild(drawerListEl);
+    drawerEl.appendChild(footer);
 
     document.body.appendChild(drawerTabBtn);
     document.body.appendChild(drawerEl);
