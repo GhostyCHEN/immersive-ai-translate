@@ -1026,6 +1026,97 @@ async function studySelection(options) {
   };
 }
 
+async function extractArticleVocab(options) {
+  const start = Date.now();
+  const articleText = String(options.articleText || '').trim().slice(0, 6000);
+  const contextTitle = String(options.contextTitle || '').trim().slice(0, 120);
+  const count = Math.max(4, Math.min(15, Number(options.count) || 10));
+  const effectiveModel = await resolveEffectiveModel(options.model || 'auto-fast');
+  const effort = options.effort || 'low';
+
+  const cacheKey = cache.makeKey(
+    `${contextTitle}|${articleText.slice(0, 1500)}|${articleText.length}`,
+    `extract-vocab:${count}`,
+    'en-zh',
+    effectiveModel
+  );
+  const cachedRaw = cache.get(cacheKey);
+  if (cachedRaw !== undefined) {
+    try {
+      const parsed = JSON.parse(cachedRaw);
+      stats.cacheHits += 1;
+      return { ok: true, ...parsed, cached: true, modelUsed: effectiveModel, durationMs: Date.now() - start };
+    } catch {
+      // Ignore corrupt cache
+    }
+  }
+
+  const fullPrompt = [
+    `你是一位资深英语阅读导师。请精读下面这篇英文文章，为中高阶英语学习者提炼核心导读和 ${count} 个最值得学习的难词、高级词汇或地道表达（跳过常见基础词）。`,
+    contextTitle ? `文章标题：${contextTitle}` : '',
+    '',
+    '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。格式如下：',
+    '{',
+    '  "summary": "用 1~2 句精炼简体中文总结本文核心观点",',
+    '  "items": [',
+    '    {',
+    '      "word": "原文中直接出现的英文单词或短语（保持原文词形以便定位高亮）",',
+    '      "phonetic": "/国际音标/",',
+    '      "pos": "词性（如 n. / v. / adj. / phrase）",',
+    '      "meaning": "在本文语境中的精准中文释义",',
+    '      "memoryTip": "极简词根/搭配助记（1句话）",',
+    '      "contextSentence": "原文包含该词的一句简短原句"',
+    '    }',
+    '  ]',
+    '}',
+    '',
+    '<ARTICLE>',
+    articleText,
+    '</ARTICLE>',
+  ]
+    .filter((l) => l !== undefined)
+    .join('\n');
+
+  const data = await runWithLimit(async () => {
+    const raw = await invokeCli({ fullPrompt, model: effectiveModel, effort });
+    const parsed = extractJsonObject(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
+      const preview = String(raw || '(空输出)').replace(/\s+/g, ' ').slice(0, 180);
+      const err = new Error(`AI 提炼生词解析失败：${preview}`);
+      err.code = 'PARSE_ERROR';
+      throw err;
+    }
+    return {
+      summary: String(parsed.summary || '').trim(),
+      items: parsed.items
+        .filter((it) => it && it.word)
+        .slice(0, count)
+        .map((it) => ({
+          word: String(it.word).trim(),
+          phonetic: String(it.phonetic || '').trim(),
+          pos: String(it.pos || '').trim(),
+          meaning: String(it.meaning || '').trim(),
+          memoryTip: String(it.memoryTip || '').trim(),
+          contextSentence: String(it.contextSentence || '').trim().slice(0, 260),
+        })),
+    };
+  });
+
+  const elapsed = Date.now() - start;
+  stats.lastDurationMs = elapsed;
+  stats.totalTranslated += data.items.length;
+  cache.set(cacheKey, JSON.stringify(data));
+  console.log(`[extract-vocab] 模型=${effectiveModel} 提炼=${data.items.length}词 耗时=${elapsed}ms`);
+
+  return {
+    ok: true,
+    ...data,
+    cached: false,
+    modelUsed: effectiveModel,
+    durationMs: elapsed,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Models Discovery (cached for 5 minutes)
 // ---------------------------------------------------------------------------
@@ -1268,6 +1359,22 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, data);
     }
 
+    if (req.method === 'POST' && pathname === '/extract-vocab') {
+      const body = await readJsonBody(req);
+      const articleText = String(body.articleText || '').trim();
+      if (articleText.length < 40) {
+        return sendJson(res, 400, { error: '当前页面英文正文过短，无法提炼生词。' });
+      }
+      const data = await extractArticleVocab({
+        articleText,
+        contextTitle: body.contextTitle || '',
+        count: body.count || 10,
+        model: body.model || 'auto-fast',
+        effort: body.effort || 'low',
+      });
+      return sendJson(res, 200, data);
+    }
+
     if (req.method === 'POST' && pathname === '/cache/clear') {
       cache.clear();
       return sendJson(res, 200, { ok: true, cacheSize: cache.size });
@@ -1354,6 +1461,7 @@ if (require.main === module) {
     pickFastModel,
     isWordOrShortPhrase,
     studySelection,
+    extractArticleVocab,
     translateBatch,
     cache,
   };

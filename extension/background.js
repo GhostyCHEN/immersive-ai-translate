@@ -338,6 +338,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         };
       }
 
+      case 'EXTRACT_PAGE_VOCAB': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const data = await fetchJsonWithAutoStart(baseUrl, '/extract-vocab', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleText: msg.articleText,
+            contextTitle: msg.contextTitle || '',
+            count: msg.count || 10,
+            model: msg.model || settings.model,
+            effort: msg.effort || settings.effort,
+          }),
+        });
+        return {
+          ok: true,
+          summary: data.summary || '',
+          items: data.items || [],
+          cached: Boolean(data.cached),
+          durationMs: data.durationMs || 0,
+        };
+      }
+
       case 'GET_WORDBOOK': {
         const wordbook = await getWordbook();
         return { ok: true, wordbook };

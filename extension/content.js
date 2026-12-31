@@ -1470,7 +1470,10 @@
   // -------------------------------------------------------------------------
 
   const PAGE_VOCAB_STORAGE_KEY = `iat_page_vocab:${window.location.pathname}`;
+  const PAGE_SUMMARY_STORAGE_KEY = `iat_page_summary:${window.location.pathname}`;
   let pageVocab = [];
+  let pageSummary = '';
+  let isExtractingVocab = false;
   let globalWordbook = [];
   let drawerOpen = false;
   let userCollapsedDrawer = false;
@@ -1488,6 +1491,8 @@
   let drawerQuizBtn = null;
   let drawerResetQuizBtn = null;
   let drawerHighlightBtn = null;
+  let drawerExtractBtn = null;
+  let drawerSummaryEl = null;
   let drawerSearchInput = null;
   const jumpCursorMap = new Map();
 
@@ -1669,8 +1674,80 @@
       const raw = sessionStorage.getItem(PAGE_VOCAB_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
       if (Array.isArray(parsed)) pageVocab = parsed;
+      pageSummary = sessionStorage.getItem(PAGE_SUMMARY_STORAGE_KEY) || '';
     } catch {
       pageVocab = [];
+      pageSummary = '';
+    }
+  }
+
+  function extractReadableArticleText() {
+    const root = document.querySelector('article, main, [role="main"]') || document.body;
+    const blocks = collectTranslatableBlocks(root);
+    const joined = blocks
+      .map((b) => b.text.replace(/\[\[\d+\]\]/g, '').replace(/\[\[\/?L\d+\]\]/g, '').trim())
+      .filter((t) => t.length >= 20)
+      .join('\n\n');
+    return joined.slice(0, 6000);
+  }
+
+  async function runAiVocabExtraction() {
+    if (isExtractingVocab) return;
+    const articleText = extractReadableArticleText();
+    if (articleText.length < 60) {
+      showToast('当前页面没有足够的英文正文供 AI 提炼难词。', true);
+      return;
+    }
+
+    isExtractingVocab = true;
+    if (drawerExtractBtn) {
+      drawerExtractBtn.disabled = true;
+      drawerExtractBtn.textContent = '✨ 提炼中…';
+    }
+
+    try {
+      const resp = await sendMessage({
+        type: 'EXTRACT_PAGE_VOCAB',
+        articleText,
+        contextTitle: document.title || '',
+        count: 10,
+      });
+
+      if (!resp?.ok) {
+        maybeShowErrorToast(resp?.error || 'AI 提炼生词失败', resp?.code);
+        return;
+      }
+
+      if (resp.summary) {
+        pageSummary = resp.summary;
+        try {
+          sessionStorage.setItem(PAGE_SUMMARY_STORAGE_KEY, pageSummary);
+        } catch {}
+      }
+
+      const items = Array.isArray(resp.items) ? resp.items : [];
+      // Insert in reverse so top item stays first
+      for (const it of [...items].reverse()) {
+        recordPageVocab(
+          {
+            ...it,
+            sourceTitle: document.title || '',
+            sourceUrl: window.location.href,
+          },
+          { autoOpen: false }
+        );
+      }
+
+      drawerTab = 'page';
+      renderVocabDrawer();
+      scheduleVocabHighlight();
+      showToast(`✨ AI 已提炼 ${items.length} 个核心生词并自动高亮原文！`);
+    } finally {
+      isExtractingVocab = false;
+      if (drawerExtractBtn) {
+        drawerExtractBtn.disabled = false;
+        drawerExtractBtn.textContent = '✨ AI 挑词';
+      }
     }
   }
 
@@ -1772,6 +1849,13 @@
     }
     if (drawerHighlightBtn) {
       drawerHighlightBtn.classList.toggle('iat-active', settings.highlightVocab !== false);
+    }
+    if (drawerSummaryEl) {
+      const showSummary = drawerTab === 'page' && Boolean(pageSummary);
+      drawerSummaryEl.classList.toggle('iat-hidden', !showSummary);
+      if (showSummary) {
+        drawerSummaryEl.textContent = `📖 导读：${pageSummary}`;
+      }
     }
 
     const sourceList = drawerTab === 'page' ? pageVocab : globalWordbook;
@@ -2058,7 +2142,7 @@
     tabs.appendChild(drawerPageTabBtn);
     tabs.appendChild(drawerAllTabBtn);
 
-    // Search filter
+    // Search filter + AI pre-extract bar
     const searchWrap = document.createElement('div');
     searchWrap.className = 'iat-drawer-search-wrap';
     drawerSearchInput = document.createElement('input');
@@ -2069,7 +2153,19 @@
       drawerSearch = e.target.value;
       renderVocabDrawer();
     });
+
+    drawerExtractBtn = document.createElement('button');
+    drawerExtractBtn.className = 'iat-drawer-extract-btn';
+    drawerExtractBtn.textContent = '✨ AI 挑词';
+    drawerExtractBtn.title = '让本地 AI 自动精读当前文章，提炼导读与 10 个核心生词';
+    drawerExtractBtn.onclick = () => runAiVocabExtraction();
+
     searchWrap.appendChild(drawerSearchInput);
+    searchWrap.appendChild(drawerExtractBtn);
+
+    // Article TL;DR summary box
+    drawerSummaryEl = document.createElement('div');
+    drawerSummaryEl.className = 'iat-drawer-summary iat-hidden';
 
     // Scrollable word list
     drawerListEl = document.createElement('div');
@@ -2078,6 +2174,7 @@
     drawerEl.appendChild(header);
     drawerEl.appendChild(tabs);
     drawerEl.appendChild(searchWrap);
+    drawerEl.appendChild(drawerSummaryEl);
     drawerEl.appendChild(drawerListEl);
 
     document.body.appendChild(drawerTabBtn);
