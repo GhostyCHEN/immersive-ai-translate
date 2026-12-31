@@ -223,7 +223,10 @@ function speakWord(text) {
 
 function renderWordbook(list) {
   currentWordbook = Array.isArray(list) ? list : [];
-  $('wordbookCount').textContent = String(currentWordbook.length);
+  const dueCount = currentWordbook.filter((it) => (Number(it.nextReviewAt) || 0) <= Date.now()).length;
+  $('wordbookCount').textContent = dueCount > 0
+    ? `${currentWordbook.length} · 待复习 ${dueCount}`
+    : String(currentWordbook.length);
   const container = $('wordbookList');
   container.textContent = '';
 

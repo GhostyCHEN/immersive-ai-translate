@@ -710,8 +710,8 @@ html[data-iat-display="translationOnly"] [data-iat-translated="1"] > .iat-trans 
 
 .iat-drawer-tabs {
   display: grid !important;
-  grid-template-columns: 1fr 1fr !important;
-  gap: 4px !important;
+  grid-template-columns: repeat(3, 1fr) !important;
+  gap: 3px !important;
   margin: 9px 12px 6px !important;
   padding: 3px !important;
   border-radius: 9px !important;
@@ -994,6 +994,156 @@ mark.iat-vocab-hl.iat-vocab-spotlight {
 
 .iat-vcard.iat-vcard-flash {
   animation: iat-card-flash 1.1s ease;
+}
+
+/* SM-2 Spaced Repetition Flashcard Review (v1.7.0) ------------------------ */
+
+.iat-review-progress {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  font-size: 11.5px !important;
+  color: var(--iat-muted) !important;
+  padding: 4px 2px 6px !important;
+}
+
+.iat-mastery-dots {
+  color: #f59e0b !important;
+  letter-spacing: 2px !important;
+  font-size: 11px !important;
+}
+
+.iat-flashcard {
+  padding: 16px 14px !important;
+  border-radius: 13px !important;
+  border: 1px solid rgba(148, 163, 184, 0.28) !important;
+  background: rgba(148, 163, 184, 0.06) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px !important;
+}
+
+.iat-fc-word {
+  font-size: 22px !important;
+  font-weight: 800 !important;
+  text-align: center !important;
+  cursor: pointer !important;
+  line-height: 1.25 !important;
+}
+
+.iat-fc-word:hover {
+  color: #2563eb !important;
+}
+
+.iat-fc-meta {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+}
+
+.iat-fc-ctx {
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+  color: var(--iat-muted) !important;
+  padding: 8px 10px !important;
+  border-radius: 8px !important;
+  background: rgba(148, 163, 184, 0.10) !important;
+  cursor: pointer !important;
+}
+
+.iat-fc-reveal-btn {
+  all: unset;
+  text-align: center !important;
+  padding: 10px !important;
+  border-radius: 9px !important;
+  background: linear-gradient(135deg, #2563eb, #0ea5e9) !important;
+  color: #ffffff !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  cursor: pointer !important;
+}
+
+.iat-fc-answer {
+  padding-top: 8px !important;
+  border-top: 1px dashed rgba(148, 163, 184, 0.3) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+}
+
+.iat-fc-meaning {
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.55 !important;
+}
+
+.iat-fc-tip {
+  font-size: 12px !important;
+  color: var(--iat-muted) !important;
+  line-height: 1.5 !important;
+}
+
+.iat-fc-ex {
+  font-size: 11.5px !important;
+  color: var(--iat-muted) !important;
+  white-space: pre-wrap !important;
+  line-height: 1.5 !important;
+}
+
+.iat-fc-ratings {
+  display: grid !important;
+  grid-template-columns: repeat(4, 1fr) !important;
+  gap: 5px !important;
+  margin-top: 4px !important;
+}
+
+.iat-rate-btn {
+  all: unset;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 2px !important;
+  padding: 7px 4px !important;
+  border-radius: 8px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  cursor: pointer !important;
+  color: #ffffff !important;
+}
+
+.iat-rate-btn small {
+  font-size: 9.5px !important;
+  font-weight: 500 !important;
+  opacity: 0.9 !important;
+}
+
+.iat-rate-again { background: #ef4444 !important; }
+.iat-rate-hard  { background: #f59e0b !important; }
+.iat-rate-good  { background: #2563eb !important; }
+.iat-rate-easy  { background: #10b981 !important; }
+
+.iat-review-done {
+  text-align: center !important;
+  padding: 34px 14px !important;
+}
+
+.iat-review-emoji {
+  font-size: 30px !important;
+  margin-bottom: 8px !important;
+}
+
+.iat-review-done-title {
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  margin-bottom: 5px !important;
+}
+
+.iat-review-done-sub {
+  font-size: 12px !important;
+  color: var(--iat-muted) !important;
 }
 
 @keyframes iat-card-flash {

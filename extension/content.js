@@ -1477,10 +1477,12 @@
   let globalWordbook = [];
   let drawerOpen = false;
   let userCollapsedDrawer = false;
-  let drawerTab = 'page'; // 'page' | 'all'
+  let drawerTab = 'page'; // 'page' | 'all' | 'review'
   let quizMode = false;
   let revealedKeys = new Set();
   let drawerSearch = '';
+  let reviewAnswerShown = false;
+  let sessionReviewedCount = 0;
 
   let drawerTabBtn = null;
   let drawerTabCountEl = null;
@@ -1488,6 +1490,7 @@
   let drawerListEl = null;
   let drawerPageTabBtn = null;
   let drawerAllTabBtn = null;
+  let drawerReviewTabBtn = null;
   let drawerQuizBtn = null;
   let drawerResetQuizBtn = null;
   let drawerHighlightBtn = null;
@@ -1833,19 +1836,25 @@
       drawerTabCountEl.textContent = pageVocab.length > 0 ? String(pageVocab.length) : '';
     }
     if (drawerPageTabBtn) {
-      drawerPageTabBtn.textContent = `本页生词 (${pageVocab.length})`;
+      drawerPageTabBtn.textContent = `本页 (${pageVocab.length})`;
       drawerPageTabBtn.classList.toggle('iat-active', drawerTab === 'page');
     }
     if (drawerAllTabBtn) {
-      drawerAllTabBtn.textContent = `全部生词 (${globalWordbook.length})`;
+      drawerAllTabBtn.textContent = `生词本 (${globalWordbook.length})`;
       drawerAllTabBtn.classList.toggle('iat-active', drawerTab === 'all');
+    }
+    const dueWords = getDueReviewWords();
+    if (drawerReviewTabBtn) {
+      drawerReviewTabBtn.textContent = dueWords.length > 0 ? `🧠 复习 (${dueWords.length})` : '🧠 复习';
+      drawerReviewTabBtn.classList.toggle('iat-active', drawerTab === 'review');
     }
     if (drawerQuizBtn) {
       drawerQuizBtn.classList.toggle('iat-active', quizMode);
-      drawerQuizBtn.textContent = quizMode ? '👁 退出自测' : '🙈 遮挡自测';
+      drawerQuizBtn.classList.toggle('iat-hidden', drawerTab === 'review');
+      drawerQuizBtn.textContent = quizMode ? '👁 退出自测' : '🙈 自测';
     }
     if (drawerResetQuizBtn) {
-      drawerResetQuizBtn.classList.toggle('iat-hidden', !quizMode || revealedKeys.size === 0);
+      drawerResetQuizBtn.classList.toggle('iat-hidden', drawerTab === 'review' || !quizMode || revealedKeys.size === 0);
     }
     if (drawerHighlightBtn) {
       drawerHighlightBtn.classList.toggle('iat-active', settings.highlightVocab !== false);
@@ -1856,6 +1865,11 @@
       if (showSummary) {
         drawerSummaryEl.textContent = `📖 导读：${pageSummary}`;
       }
+    }
+
+    if (drawerTab === 'review') {
+      renderFlashcardReview(dueWords);
+      return;
     }
 
     const sourceList = drawerTab === 'page' ? pageVocab : globalWordbook;
@@ -2040,6 +2054,154 @@
     }
   }
 
+  function getDueReviewWords() {
+    const now = Date.now();
+    return globalWordbook
+      .filter((it) => (Number(it.nextReviewAt) || 0) <= now)
+      .sort((a, b) => (Number(a.mastery) || 0) - (Number(b.mastery) || 0));
+  }
+
+  function renderMasteryDots(mastery) {
+    const level = Math.max(0, Math.min(5, Number(mastery) || 0));
+    return '●'.repeat(level) + '○'.repeat(5 - level);
+  }
+
+  function renderFlashcardReview(dueWords) {
+    drawerListEl.textContent = '';
+
+    if (globalWordbook.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'iat-drawer-empty';
+      empty.innerHTML =
+        '生词本还是空的。<br/>先在「本页」词条上点击 <strong>☆</strong> 永久收藏生词，即可按艾宾浩斯遗忘曲线进行闪卡复习！';
+      drawerListEl.appendChild(empty);
+      return;
+    }
+
+    if (dueWords.length === 0) {
+      const doneBox = document.createElement('div');
+      doneBox.className = 'iat-review-done';
+      const masteredCount = globalWordbook.filter((w) => (Number(w.mastery) || 0) >= 4).length;
+      doneBox.innerHTML = `
+        <div class="iat-review-emoji">🎉</div>
+        <div class="iat-review-done-title">今日待复习生词已清空！</div>
+        <div class="iat-review-done-sub">总词库 ${globalWordbook.length} 词 · 已熟练 ${masteredCount} 词 · 本次复习 ${sessionReviewedCount} 词</div>
+      `;
+      drawerListEl.appendChild(doneBox);
+      return;
+    }
+
+    const current = dueWords[0];
+    const progress = document.createElement('div');
+    progress.className = 'iat-review-progress';
+    progress.innerHTML = `<span>待复习 <strong>${dueWords.length}</strong> 词 · 已复习 ${sessionReviewedCount} 词</span><span class="iat-mastery-dots" title="熟练度">${renderMasteryDots(current.mastery)}</span>`;
+    drawerListEl.appendChild(progress);
+
+    const card = document.createElement('div');
+    card.className = 'iat-flashcard';
+
+    const wordEl = document.createElement('div');
+    wordEl.className = 'iat-fc-word';
+    wordEl.textContent = current.word;
+    wordEl.title = '点击朗读';
+    wordEl.onclick = () => speakEnglish(current.word, 'en-US');
+    card.appendChild(wordEl);
+
+    const meta = document.createElement('div');
+    meta.className = 'iat-fc-meta';
+    if (current.pos) {
+      const pos = document.createElement('span');
+      pos.className = 'iat-vcard-pos';
+      pos.textContent = current.pos;
+      meta.appendChild(pos);
+    }
+    if (current.phonetic) {
+      const ph = document.createElement('span');
+      ph.className = 'iat-vcard-ph';
+      ph.textContent = current.phonetic;
+      meta.appendChild(ph);
+    }
+    const usBtn = document.createElement('button');
+    usBtn.className = 'iat-tts-btn';
+    usBtn.textContent = '🔊 美';
+    usBtn.onclick = () => speakEnglish(current.word, 'en-US');
+    const ukBtn = document.createElement('button');
+    ukBtn.className = 'iat-tts-btn';
+    ukBtn.textContent = '🔊 英';
+    ukBtn.onclick = () => speakEnglish(current.word, 'en-GB');
+    meta.appendChild(usBtn);
+    meta.appendChild(ukBtn);
+    card.appendChild(meta);
+
+    if (current.contextSentence) {
+      const ctx = document.createElement('div');
+      ctx.className = 'iat-fc-ctx';
+      ctx.textContent = current.contextSentence;
+      ctx.title = '点击朗读原句';
+      ctx.onclick = () => speakEnglish(current.contextSentence, 'en-US');
+      card.appendChild(ctx);
+    }
+
+    if (!reviewAnswerShown) {
+      const revealBtn = document.createElement('button');
+      revealBtn.className = 'iat-fc-reveal-btn';
+      revealBtn.textContent = '显示中文释义与助记';
+      revealBtn.onclick = () => {
+        reviewAnswerShown = true;
+        renderVocabDrawer();
+      };
+      card.appendChild(revealBtn);
+    } else {
+      const ans = document.createElement('div');
+      ans.className = 'iat-fc-answer';
+      const meaning = document.createElement('div');
+      meaning.className = 'iat-fc-meaning';
+      meaning.textContent = current.meaning || '（无释义）';
+      ans.appendChild(meaning);
+
+      if (current.memoryTip) {
+        const tip = document.createElement('div');
+        tip.className = 'iat-fc-tip';
+        tip.textContent = `💡 ${current.memoryTip}`;
+        ans.appendChild(tip);
+      }
+      if (current.exampleEn) {
+        const ex = document.createElement('div');
+        ex.className = 'iat-fc-ex';
+        ex.textContent = `${current.exampleEn}${current.exampleZh ? `\n${current.exampleZh}` : ''}`;
+        ans.appendChild(ex);
+      }
+      card.appendChild(ans);
+
+      const rateGrid = document.createElement('div');
+      rateGrid.className = 'iat-fc-ratings';
+      const ratings = [
+        { q: 'again', label: '重来', sub: '10分钟', cls: 'iat-rate-again' },
+        { q: 'hard', label: '模糊', sub: '1天', cls: 'iat-rate-hard' },
+        { q: 'good', label: '认识', sub: '延后', cls: 'iat-rate-good' },
+        { q: 'easy', label: '已掌握', sub: '7天+', cls: 'iat-rate-easy' },
+      ];
+      for (const r of ratings) {
+        const b = document.createElement('button');
+        b.className = `iat-rate-btn ${r.cls}`;
+        b.innerHTML = `<span>${r.label}</span><small>${r.sub}</small>`;
+        b.onclick = async () => {
+          const resp = await sendMessage({ type: 'REVIEW_WORD', word: current.word, quality: r.q });
+          if (resp?.ok) {
+            globalWordbook = resp.wordbook || [];
+            sessionReviewedCount += 1;
+            reviewAnswerShown = false;
+            renderVocabDrawer();
+          }
+        };
+        rateGrid.appendChild(b);
+      }
+      card.appendChild(rateGrid);
+    }
+
+    drawerListEl.appendChild(card);
+  }
+
   function createVocabDrawer() {
     if (drawerEl || !document.body) return;
 
@@ -2121,7 +2283,7 @@
     header.appendChild(title);
     header.appendChild(headerBtns);
 
-    // Segmented tabs: Page vs All
+    // Segmented tabs: Page vs All vs Spaced-Repetition Review
     const tabs = document.createElement('div');
     tabs.className = 'iat-drawer-tabs';
 
@@ -2139,8 +2301,17 @@
       renderVocabDrawer();
     };
 
+    drawerReviewTabBtn = document.createElement('button');
+    drawerReviewTabBtn.className = 'iat-drawer-seg';
+    drawerReviewTabBtn.onclick = () => {
+      drawerTab = 'review';
+      reviewAnswerShown = false;
+      renderVocabDrawer();
+    };
+
     tabs.appendChild(drawerPageTabBtn);
     tabs.appendChild(drawerAllTabBtn);
+    tabs.appendChild(drawerReviewTabBtn);
 
     // Search filter + AI pre-extract bar
     const searchWrap = document.createElement('div');

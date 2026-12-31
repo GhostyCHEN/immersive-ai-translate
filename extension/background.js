@@ -53,23 +53,77 @@ async function saveWordbookEntry(entry) {
   const list = await getWordbook();
   const key = String(entry.word || '').trim().toLowerCase();
   if (!key) return list;
+  const existing = list.find((it) => String(it.word || '').trim().toLowerCase() === key);
   const filtered = list.filter((it) => String(it.word || '').trim().toLowerCase() !== key);
   const next = [
     {
       word: String(entry.word || '').trim(),
-      phonetic: String(entry.phonetic || ''),
-      pos: String(entry.pos || ''),
-      meaning: String(entry.meaning || ''),
-      memoryTip: String(entry.memoryTip || ''),
-      exampleEn: String(entry.exampleEn || ''),
-      exampleZh: String(entry.exampleZh || ''),
-      contextSentence: String(entry.contextSentence || ''),
-      sourceTitle: String(entry.sourceTitle || ''),
-      sourceUrl: String(entry.sourceUrl || ''),
-      savedAt: Date.now(),
+      phonetic: String(entry.phonetic || existing?.phonetic || ''),
+      pos: String(entry.pos || existing?.pos || ''),
+      meaning: String(entry.meaning || existing?.meaning || ''),
+      memoryTip: String(entry.memoryTip || existing?.memoryTip || ''),
+      exampleEn: String(entry.exampleEn || existing?.exampleEn || ''),
+      exampleZh: String(entry.exampleZh || existing?.exampleZh || ''),
+      contextSentence: String(entry.contextSentence || existing?.contextSentence || ''),
+      sourceTitle: String(entry.sourceTitle || existing?.sourceTitle || ''),
+      sourceUrl: String(entry.sourceUrl || existing?.sourceUrl || ''),
+      savedAt: existing?.savedAt || Date.now(),
+      mastery: existing?.mastery ?? 0,
+      intervalDays: existing?.intervalDays ?? 0,
+      reviewCount: existing?.reviewCount ?? 0,
+      nextReviewAt: existing?.nextReviewAt ?? 0,
+      lastReviewedAt: existing?.lastReviewedAt ?? 0,
     },
     ...filtered,
   ].slice(0, 1000);
+  await chrome.storage.local.set({ wordbook: next });
+  broadcastWordbook(next);
+  return next;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+async function reviewWordbookEntry(word, quality) {
+  const list = await getWordbook();
+  const key = String(word || '').trim().toLowerCase();
+  const now = Date.now();
+  const next = list.map((it) => {
+    if (String(it.word || '').trim().toLowerCase() !== key) return it;
+    const prevMastery = Number(it.mastery) || 0;
+    const prevInterval = Number(it.intervalDays) || 0;
+    let mastery = prevMastery;
+    let intervalDays = prevInterval;
+    let nextReviewAt = now;
+
+    if (quality === 'again') {
+      mastery = Math.max(0, prevMastery - 1);
+      intervalDays = 0;
+      nextReviewAt = now + 10 * 60 * 1000; // 10 min
+    } else if (quality === 'hard') {
+      mastery = Math.min(5, Math.max(1, prevMastery));
+      intervalDays = Math.max(1, Math.round((prevInterval || 1) * 1.2));
+      nextReviewAt = now + intervalDays * DAY_MS;
+    } else if (quality === 'easy') {
+      mastery = 5;
+      intervalDays = Math.max(7, Math.round((prevInterval || 3) * 3));
+      nextReviewAt = now + intervalDays * DAY_MS;
+    } else {
+      // 'good'
+      mastery = Math.min(5, prevMastery + 1);
+      intervalDays = prevInterval < 1 ? 1 : prevInterval === 1 ? 3 : Math.round(prevInterval * 2.2);
+      nextReviewAt = now + intervalDays * DAY_MS;
+    }
+
+    return {
+      ...it,
+      mastery,
+      intervalDays,
+      reviewCount: (Number(it.reviewCount) || 0) + 1,
+      lastReviewedAt: now,
+      nextReviewAt,
+    };
+  });
+
   await chrome.storage.local.set({ wordbook: next });
   broadcastWordbook(next);
   return next;
@@ -368,6 +422,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'SAVE_WORD': {
         const wordbook = await saveWordbookEntry(msg.entry || {});
+        return { ok: true, wordbook };
+      }
+
+      case 'REVIEW_WORD': {
+        const wordbook = await reviewWordbookEntry(msg.word || '', msg.quality || 'good');
         return { ok: true, wordbook };
       }
 
