@@ -54,18 +54,23 @@ async function updateSetting(partial) {
   }
 }
 
-function renderLiveAsrUI(asrInfo) {
+function renderLiveAsrUI(asrInfo, serverOutdated = false) {
   const btn = $('liveAsrBtn');
   const statusEl = $('asrStatusText');
   const hintEl = $('asrInstallHint');
   const cmdEl = $('asrInstallCmd');
 
-  if (asrInfo) {
+  if (serverOutdated) {
+    asrReady = false;
+    statusEl.textContent = '本地服务版本较旧，请展开底部点击「重启服务」';
+    hintEl.classList.add('hidden');
+  } else if (asrInfo) {
     asrReady = Boolean(asrInfo.available);
     if (asrInfo.available) {
+      const modeTag = asrInfo.hotServer ? 'whisper-server 热常驻' : asrInfo.engine || 'whisper-cpp';
       statusEl.textContent = isLiveAsrActive
         ? '🔴 正在捕获当前页视频音频并实时翻译…'
-        : `就绪（${asrInfo.engine || 'whisper-cpp'} · 日/英/韩）`;
+        : `就绪（${modeTag} · 日/英/韩）`;
       hintEl.classList.add('hidden');
     } else {
       statusEl.textContent =
@@ -188,6 +193,7 @@ async function checkHealth(refresh = false) {
 
   const oneClickBtn = $('oneClickStartBtn');
   const stopServerBtn = $('stopServerBtn');
+  const restartServerBtn = $('restartServerBtn');
 
   if (!resp.ok || !resp.health) {
     pill.className = 'status-pill status-err';
@@ -195,6 +201,7 @@ async function checkHealth(refresh = false) {
     alertBanner.classList.remove('hidden', 'alert-warn');
     oneClickBtn.classList.remove('hidden');
     stopServerBtn.classList.add('hidden');
+    restartServerBtn.classList.add('hidden');
     $('alertTitle').textContent = '本地翻译服务未运行';
     $('alertDesc').textContent = '点击下方按钮直接拉起本地服务，或手动在项目目录运行：';
     $('alertCmd').textContent = START_CMD;
@@ -204,9 +211,10 @@ async function checkHealth(refresh = false) {
   const h = resp.health;
   $('cacheCount').textContent = String(h.cacheSize ?? 0);
   populateModels(h.models || [], h.recommendedFastModel || '');
-  renderLiveAsrUI(h.asr || null);
+  renderLiveAsrUI(h.asr || null, !h.asr);
   oneClickBtn.classList.add('hidden');
   stopServerBtn.classList.remove('hidden');
+  restartServerBtn.classList.remove('hidden');
 
   const statsBar = $('statsBar');
   if (h.stats) {
@@ -406,6 +414,19 @@ async function init() {
     $('alertTitle').textContent = '自动启动失败';
     $('alertDesc').textContent = resp?.error || '请尝试手动在终端启动本地服务：';
     $('alertCmd').textContent = START_CMD;
+  });
+
+  $('restartServerBtn').addEventListener('click', async () => {
+    const out = $('testOutput');
+    out.classList.remove('hidden');
+    out.textContent = '正在重启本地服务以加载最新版本…';
+    const resp = await bgMessage({ type: 'RESTART_LOCAL_SERVER' });
+    if (resp?.ok) {
+      out.textContent = '✓ 本地服务已重启！';
+      await checkHealth(true);
+    } else {
+      out.textContent = `✕ 重启失败：${resp?.error || '请确认已执行 install-native-host'}`;
+    }
   });
 
   $('stopServerBtn').addEventListener('click', async () => {

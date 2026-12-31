@@ -23,6 +23,9 @@ const os = require('node:os');
 
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 17865);
+const WHISPER_SERVER_PORT = Number(process.env.WHISPER_SERVER_PORT || 17866);
+const WHISPER_IDLE_MS = 10 * 60 * 1000;
+const SERVER_VERSION = '2.1.0';
 const MAX_CONCURRENCY = Math.max(1, Number(process.env.MAX_CONCURRENCY || 1));
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 90000);
 const MAX_CACHE_ENTRIES = Number(process.env.MAX_CACHE_ENTRIES || 5000);
@@ -229,26 +232,56 @@ function resolveAsrEngine() {
   return null;
 }
 
+function findWhisperServerBinary() {
+  if (process.env.WHISPER_SERVER_BIN && fileExistsExecutable(process.env.WHISPER_SERVER_BIN)) {
+    return process.env.WHISPER_SERVER_BIN;
+  }
+  const home = os.homedir();
+  const candidates = IS_WIN
+    ? [
+        path.join(WHISPER_MODEL_DIR, 'whisper-server.exe'),
+        path.join(home, '.local', 'bin', 'whisper-server.exe'),
+      ]
+    : [
+        '/opt/homebrew/bin/whisper-server',
+        '/usr/local/bin/whisper-server',
+        path.join(home, '.local', 'bin', 'whisper-server'),
+      ];
+  for (const p of candidates) {
+    if (fileExistsExecutable(p)) return p;
+  }
+  return findInPath('whisper-server') || '';
+}
+
 function getAsrStatus() {
   const detected = resolveAsrEngine();
-  if (!detected) {
+  const serverBin = findWhisperServerBinary();
+  if (!detected && !serverBin) {
     return {
       available: false,
       engine: null,
       binaryPath: null,
+      serverBinaryPath: null,
       modelPath: '',
+      hotServer: false,
       reason: 'MISSING_ENGINE',
       installHint: IS_WIN
         ? 'powershell -ExecutionPolicy Bypass -File .\\install-asr-windows.ps1'
         : './install-asr-macos.sh',
     };
   }
-  if (detected.engine === 'whisper-cpp' && !detected.modelPath) {
+  const modelPath = detected ? detected.modelPath : findWhisperModelFile();
+  const engine = serverBin && (!detected || detected.engine === 'whisper-cpp')
+    ? 'whisper-server'
+    : detected.engine;
+  if ((engine === 'whisper-cpp' || engine === 'whisper-server') && !modelPath) {
     return {
       available: false,
-      engine: detected.engine,
-      binaryPath: detected.bin,
+      engine,
+      binaryPath: detected?.bin || serverBin,
+      serverBinaryPath: serverBin || null,
       modelPath: '',
+      hotServer: Boolean(serverBin),
       reason: 'MISSING_MODEL',
       installHint: IS_WIN
         ? 'powershell -ExecutionPolicy Bypass -File .\\install-asr-windows.ps1'
@@ -257,12 +290,179 @@ function getAsrStatus() {
   }
   return {
     available: true,
-    engine: detected.engine,
-    binaryPath: detected.bin,
-    modelPath: detected.modelPath,
+    engine,
+    binaryPath: detected?.bin || serverBin,
+    serverBinaryPath: serverBin || null,
+    modelPath,
+    hotServer: Boolean(serverBin && engine === 'whisper-server'),
     reason: 'OK',
     installHint: '',
   };
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Hot `whisper-server` Manager (keeps model warm in GPU/RAM!)
+// ---------------------------------------------------------------------------
+
+let whisperServerProc = null;
+let whisperServerReadyPromise = null;
+let whisperIdleTimer = null;
+
+function stopWhisperServer() {
+  if (whisperIdleTimer) {
+    clearTimeout(whisperIdleTimer);
+    whisperIdleTimer = null;
+  }
+  if (whisperServerProc) {
+    try {
+      whisperServerProc.kill('SIGTERM');
+    } catch {}
+    whisperServerProc = null;
+  }
+  whisperServerReadyPromise = null;
+}
+
+function resetWhisperIdleTimer() {
+  if (whisperIdleTimer) clearTimeout(whisperIdleTimer);
+  whisperIdleTimer = setTimeout(() => {
+    console.log('[whisper-server] 空闲 10 分钟，自动释放常驻语音模型内存');
+    stopWhisperServer();
+  }, WHISPER_IDLE_MS);
+  whisperIdleTimer.unref?.();
+}
+
+function probeWhisperServer() {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { host: HOST, port: WHISPER_SERVER_PORT, path: '/', method: 'GET', timeout: 800 },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode >= 200 && res.statusCode < 500);
+      }
+    );
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.end();
+  });
+}
+
+async function ensureWhisperServer(serverBin, modelPath) {
+  if (whisperServerProc && !whisperServerProc.killed) {
+    if (await probeWhisperServer()) {
+      resetWhisperIdleTimer();
+      return true;
+    }
+  }
+  if (whisperServerReadyPromise) return whisperServerReadyPromise;
+
+  whisperServerReadyPromise = (async () => {
+    if (await probeWhisperServer()) {
+      resetWhisperIdleTimer();
+      return true;
+    }
+    console.log(`[whisper-server] 正在后台常驻加载语音模型: ${path.basename(modelPath)} (port ${WHISPER_SERVER_PORT})...`);
+    const proc = spawn(
+      serverBin,
+      [
+        '--host', HOST,
+        '--port', String(WHISPER_SERVER_PORT),
+        '-m', modelPath,
+        '-l', 'auto',
+        '-nt',
+        '-sns',
+        '--no-fallback',
+        '--inference-path', '/inference',
+      ],
+      {
+        cwd: WORKDIR,
+        stdio: ['ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+      }
+    );
+    whisperServerProc = proc;
+    proc.on('exit', () => {
+      if (whisperServerProc === proc) {
+        whisperServerProc = null;
+        whisperServerReadyPromise = null;
+      }
+    });
+
+    // Wait up to 25s on first cold Metal shader compile + model load
+    for (let i = 0; i < 100; i++) {
+      if (!whisperServerProc || proc.exitCode !== null) {
+        whisperServerReadyPromise = null;
+        return false;
+      }
+      if (await probeWhisperServer()) {
+        console.log('[whisper-server] 常驻模型就绪，后续识别进入毫秒级热推理！');
+        resetWhisperIdleTimer();
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    stopWhisperServer();
+    return false;
+  })();
+
+  try {
+    return await whisperServerReadyPromise;
+  } finally {
+    whisperServerReadyPromise = null;
+  }
+}
+
+function callWhisperServerInference(wavBuf, lang) {
+  return new Promise((resolve, reject) => {
+    const boundary = `----IATWhisper${Date.now().toString(16)}`;
+    const fields = [
+      `--${boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n${lang}\r\n`,
+      `--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\njson\r\n`,
+      `--${boundary}\r\nContent-Disposition: form-data; name="temperature"\r\n\r\n0.0\r\n`,
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\nContent-Type: audio/wav\r\n\r\n`,
+    ];
+    const headBuf = Buffer.from(fields.join(''), 'utf8');
+    const tailBuf = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    const body = Buffer.concat([headBuf, wavBuf, tailBuf]);
+
+    const req = http.request(
+      {
+        host: HOST,
+        port: WHISPER_SERVER_PORT,
+        path: '/inference',
+        method: 'POST',
+        timeout: 25000,
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': body.length,
+        },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c.toString('utf8')));
+        res.on('end', () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return reject(new Error(`whisper-server HTTP ${res.statusCode}: ${data.slice(0, 120)}`));
+          }
+          try {
+            const parsed = JSON.parse(data);
+            resolve(cleanAsrTranscript(parsed.text || ''));
+          } catch {
+            resolve(cleanAsrTranscript(data));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('whisper-server 推理超时'));
+    });
+    req.write(body);
+    req.end();
+  });
 }
 
 // Common Whisper hallucinations on silence/music in Japanese videos
@@ -372,6 +572,66 @@ function runLocalAsr(wavPath, langCode = 'ja') {
   });
 }
 
+async function runLocalAsrBuffer(wavBuf, langCode = 'ja') {
+  const status = getAsrStatus();
+  if (!status.available) {
+    const err = new Error(
+      status.reason === 'MISSING_MODEL'
+        ? '已检测到 whisper，但缺少语音模型文件，请运行 ./install-asr-macos.sh 下载日语语音模型。'
+        : '未检测到本地语音识别引擎（whisper-cpp），请先在项目目录运行 ./install-asr-macos.sh（Windows 运行 install-asr-windows.ps1）。'
+    );
+    err.code = 'ASR_NOT_INSTALLED';
+    throw err;
+  }
+
+  const lang = ['ja', 'en', 'ko', 'auto'].includes(langCode) ? langCode : 'ja';
+
+  // Prefer persistent hot whisper-server (0.15~0.35s per clip!) when available and not overridden by WHISPER_BIN
+  if (status.hotServer && status.serverBinaryPath && !process.env.WHISPER_BIN) {
+    try {
+      const ready = await ensureWhisperServer(status.serverBinaryPath, status.modelPath);
+      if (ready) {
+        resetWhisperIdleTimer();
+        const text = await callWhisperServerInference(wavBuf, lang);
+        return { text, engine: 'whisper-server' };
+      }
+    } catch (err) {
+      console.warn('[whisper-server] 热推理回退到 whisper-cli:', err.message);
+    }
+  }
+
+  const wavPath = path.join(WORKDIR, `asr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
+  fs.writeFileSync(wavPath, wavBuf);
+  try {
+    return await runLocalAsr(wavPath, lang);
+  } finally {
+    try {
+      if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+    } catch {}
+  }
+}
+
+async function asrOnlyAudio(options) {
+  const start = Date.now();
+  const audioBase64 = String(options.audioBase64 || '');
+  if (!audioBase64) {
+    const err = new Error('Missing audioBase64');
+    err.statusCode = 400;
+    throw err;
+  }
+  const lang = options.sourceLang || 'ja';
+  const wavBuf = Buffer.from(audioBase64, 'base64');
+  if (wavBuf.length < 2000 || wavBuf.length > 8 * 1024 * 1024) {
+    return { ok: true, original: '', skipped: true, asrMs: Date.now() - start };
+  }
+  const { text: original, engine: asrEngine } = await runLocalAsrBuffer(wavBuf, lang);
+  const asrMs = Date.now() - start;
+  if (original) {
+    console.log(`[asr-only] ${asrEngine}(${asrMs}ms) | "${original.slice(0, 40)}"`);
+  }
+  return { ok: true, original, asrEngine, asrMs };
+}
+
 async function asrAndTranslateAudio(options) {
   const start = Date.now();
   const audioBase64 = String(options.audioBase64 || '');
@@ -387,50 +647,41 @@ async function asrAndTranslateAudio(options) {
     return { ok: true, original: '', translated: '', skipped: true, durationMs: Date.now() - start };
   }
 
-  const wavPath = path.join(WORKDIR, `asr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
-  fs.writeFileSync(wavPath, wavBuf);
+  const asrStart = Date.now();
+  const { text: original, engine: asrEngine } = await runLocalAsrBuffer(wavBuf, lang);
+  const asrMs = Date.now() - asrStart;
 
-  try {
-    const asrStart = Date.now();
-    const { text: original, engine: asrEngine } = await runLocalAsr(wavPath, lang);
-    const asrMs = Date.now() - asrStart;
-
-    if (!original) {
-      return { ok: true, original: '', translated: '', asrEngine, asrMs, durationMs: Date.now() - start };
-    }
-
-    const langLabel =
-      lang === 'ja' ? '日语（视频口语字幕）' : lang === 'ko' ? '韩语（视频字幕）' : lang === 'en' ? '英语（视频字幕）' : 'auto';
-
-    const trStart = Date.now();
-    const tr = await translateBatch([{ id: '0', text: original }], {
-      targetLang: '简体中文',
-      sourceLang: langLabel,
-      style: 'subtitle',
-      model: options.model || 'auto-fast',
-      effort: options.effort || 'low',
-      contextTitle: options.contextTitle || '',
-      prevContext: options.prevContext || '',
-      glossary: options.glossary || '',
-    });
-    const translateMs = Date.now() - trStart;
-    const translated = tr.results[0]?.text || '';
-    console.log(`[asr-live] ${asrEngine}(${asrMs}ms) + agy(${translateMs}ms) | "${original.slice(0, 28)}" -> "${translated.slice(0, 28)}"`);
-
-    return {
-      ok: true,
-      original,
-      translated,
-      asrEngine,
-      asrMs,
-      translateMs,
-      durationMs: Date.now() - start,
-    };
-  } finally {
-    try {
-      if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
-    } catch {}
+  if (!original) {
+    return { ok: true, original: '', translated: '', asrEngine, asrMs, durationMs: Date.now() - start };
   }
+
+  const langLabel =
+    lang === 'ja' ? '日语（视频口语字幕）' : lang === 'ko' ? '韩语（视频字幕）' : lang === 'en' ? '英语（视频字幕）' : 'auto';
+
+  const trStart = Date.now();
+  const tr = await translateBatch([{ id: '0', text: original }], {
+    targetLang: '简体中文',
+    sourceLang: langLabel,
+    style: 'subtitle',
+    model: options.model || 'auto-fast',
+    effort: options.effort || 'low',
+    contextTitle: options.contextTitle || '',
+    prevContext: options.prevContext || '',
+    glossary: options.glossary || '',
+  });
+  const translateMs = Date.now() - trStart;
+  const translated = tr.results[0]?.text || '';
+  console.log(`[asr-live] ${asrEngine}(${asrMs}ms) + agy(${translateMs}ms) | "${original.slice(0, 28)}" -> "${translated.slice(0, 28)}"`);
+
+  return {
+    ok: true,
+    original,
+    translated,
+    asrEngine,
+    asrMs,
+    translateMs,
+    durationMs: Date.now() - start,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,19 +1455,71 @@ async function translateBatch(items, options) {
 // English Learning Lookup (`/study`) — Word/Phrase Card & Sentence Breakdown
 // ---------------------------------------------------------------------------
 
+function isJapaneseText(text) {
+  return /[\u3040-\u30ff]/.test(String(text || ''));
+}
+
 function isWordOrShortPhrase(text) {
   const cleaned = String(text || '').trim();
   if (!cleaned || cleaned.length > 48) return false;
   if (/[.!?。！？\n]/.test(cleaned)) return false;
+  if (isJapaneseText(cleaned)) {
+    return cleaned.length <= 14;
+  }
   const words = cleaned.split(/\s+/).filter(Boolean);
   return words.length >= 1 && words.length <= 4;
 }
 
-function buildStudyPrompt({ text, contextSentence, contextTitle, mode }) {
+function buildStudyPrompt({ text, contextSentence, contextTitle, mode, lang }) {
   const ctxLines = [];
   if (contextTitle) ctxLines.push(`网页标题：${contextTitle.slice(0, 100)}`);
   if (contextSentence) ctxLines.push(`所在原句：${contextSentence.slice(0, 320)}`);
   const ctxBlock = ctxLines.length > 0 ? `${ctxLines.join('\n')}\n` : '';
+
+  if (lang === 'ja') {
+    if (mode === 'word') {
+      return [
+        '你是一位专业、精炼的日语学习导师。请针对下面选中的日语单词或短语，输出一份用于日语学习的 JSON 对象。',
+        ctxBlock.trim(),
+        `目标日语词/短语：${text}`,
+        '',
+        '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。字段如下：',
+        '{',
+        '  "mode": "word",',
+        '  "lang": "ja",',
+        '  "word": "词典原形（若是变形请给原形并在 memoryTip 说明当前变形）",',
+        '  "phonetic": "平假名读音与罗马音（如 だいじょうぶ · daijōbu）",',
+        '  "pos": "词性及级别（如 形容动词 · N5 或 五段动词 · N3）",',
+        '  "contextMeaning": "在当前所在原句中的精准中文释义（1句话以内）",',
+        '  "commonMeanings": ["常见核心释义1", "常见核心释义2"],',
+        '  "memoryTip": "动词/形容词变形拆解、汉字联想或口语用法要点（1句话）",',
+        '  "collocations": ["常用搭配1 - 中文", "常用搭配2 - 中文"],',
+        '  "examples": [{"en": "自然简短日语例句（带假名更佳）", "zh": "自然中文翻译"}]',
+        '}',
+      ]
+        .filter((l) => l !== undefined)
+        .join('\n');
+    }
+
+    return [
+      '你是一位专业、精炼的日语精读老师。请解析下面选中的日语句子，输出一份用于日语学习的 JSON 对象。',
+      ctxBlock.trim(),
+      `选中日语：${text}`,
+      '',
+      '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。字段如下：',
+      '{',
+      '  "mode": "sentence",',
+      '  "lang": "ja",',
+      '  "translation": "地道自然的简体中文翻译",',
+      '  "keyVocab": [',
+      '    {"word": "核心日语词或惯用表达", "phonetic": "平假名读音", "meaning": "在本句中的简明中文释义"}',
+      '  ],',
+      '  "grammarTip": "1~2句极简日语语法、助词、敬语或口语省略点拨"',
+      '}',
+    ]
+      .filter((l) => l !== undefined)
+      .join('\n');
+  }
 
   if (mode === 'word') {
     return [
@@ -1227,6 +1530,7 @@ function buildStudyPrompt({ text, contextSentence, contextTitle, mode }) {
       '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。字段如下：',
       '{',
       '  "mode": "word",',
+      '  "lang": "en",',
       '  "word": "规范词形或短语（如原词即可）",',
       '  "phonetic": "国际音标（如 /ˈfrɪk.ʃən/，短语可写核心词音标）",',
       '  "pos": "当前语境词性（如 n. / v. / adj. / adv. / phrase）",',
@@ -1249,6 +1553,7 @@ function buildStudyPrompt({ text, contextSentence, contextTitle, mode }) {
     '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。字段如下：',
     '{',
     '  "mode": "sentence",',
+    '  "lang": "en",',
     '  "translation": "地道自然的简体中文翻译",',
     '  "keyVocab": [',
     '    {"word": "核心生词或地道短语", "phonetic": "/音标/", "meaning": "在本句中的简明中文释义"}',
@@ -1266,14 +1571,15 @@ async function studySelection(options) {
   const text = String(options.text || '').trim();
   const contextSentence = String(options.contextSentence || '').trim().slice(0, 320);
   const contextTitle = String(options.contextTitle || '').trim().slice(0, 100);
+  const lang = options.lang === 'ja' || isJapaneseText(text) ? 'ja' : 'en';
   const mode = isWordOrShortPhrase(text) ? 'word' : 'sentence';
   const effectiveModel = await resolveEffectiveModel(options.model || 'auto-fast');
   const effort = options.effort || 'low';
 
   const cacheKey = cache.makeKey(
     `${text}|${contextSentence.slice(0, 120)}`,
-    `study:${mode}`,
-    'en-zh',
+    `study:${lang}:${mode}`,
+    `${lang}-zh`,
     effectiveModel
   );
   const cachedRaw = cache.get(cacheKey);
@@ -1289,17 +1595,18 @@ async function studySelection(options) {
   }
 
   const card = await runWithLimit(async () => {
-    const fullPrompt = buildStudyPrompt({ text, contextSentence, contextTitle, mode });
+    const fullPrompt = buildStudyPrompt({ text, contextSentence, contextTitle, mode, lang });
     const raw = await invokeCli({ fullPrompt, model: effectiveModel, effort });
     const parsed = extractJsonObject(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       const preview = String(raw || '(空输出)').replace(/\s+/g, ' ').slice(0, 180);
-      const err = new Error(`英语精学解析失败：${preview}`);
+      const err = new Error(`外语精学解析失败：${preview}`);
       err.code = 'PARSE_ERROR';
       throw err;
     }
     return {
       mode: parsed.mode === 'sentence' || mode === 'sentence' ? 'sentence' : 'word',
+      lang: parsed.lang === 'ja' || lang === 'ja' ? 'ja' : 'en',
       word: String(parsed.word || text),
       phonetic: String(parsed.phonetic || ''),
       pos: String(parsed.pos || ''),
@@ -1336,7 +1643,7 @@ async function studySelection(options) {
   const elapsed = Date.now() - start;
   stats.lastDurationMs = elapsed;
   cache.set(cacheKey, JSON.stringify(card));
-  console.log(`[study] mode=${card.mode} 模型=${effectiveModel} 词句="${text.slice(0, 32)}" 耗时=${elapsed}ms`);
+  console.log(`[study] lang=${card.lang} mode=${card.mode} 模型=${effectiveModel} 词句="${text.slice(0, 32)}" 耗时=${elapsed}ms`);
 
   return {
     ok: true,
@@ -1607,6 +1914,7 @@ async function handleRequest(req, res) {
       const authInfo = await checkModelsAndAuth(forceCheck);
       return sendJson(res, 200, {
         ok: Boolean(CLI),
+        serverVersion: SERVER_VERSION,
         engine: CLI ? CLI.name : null,
         binaryPath: CLI ? CLI.bin : null,
         authenticated: authInfo.authenticated,
@@ -1699,6 +2007,15 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, data);
     }
 
+    if (req.method === 'POST' && pathname === '/asr-only') {
+      const body = await readJsonBody(req);
+      const data = await asrOnlyAudio({
+        audioBase64: body.audioBase64,
+        sourceLang: body.sourceLang || 'ja',
+      });
+      return sendJson(res, 200, data);
+    }
+
     if (req.method === 'POST' && pathname === '/asr-translate') {
       const body = await readJsonBody(req);
       const data = await asrAndTranslateAudio({
@@ -1747,6 +2064,7 @@ const server = http.createServer(handleRequest);
 
 // Graceful shutdown
 function shutdown() {
+  stopWhisperServer();
   cache.saveSync();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();
@@ -1802,6 +2120,7 @@ if (require.main === module) {
     extractArticleVocab,
     getAsrStatus,
     cleanAsrTranscript,
+    asrOnlyAudio,
     asrAndTranslateAudio,
     translateBatch,
     cache,

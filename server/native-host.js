@@ -166,6 +166,17 @@ async function handleAction(msg) {
     return { ok: true, stopped: res.ok };
   }
 
+  if (action === 'restart') {
+    await httpRequest('POST', port, '/shutdown', 2000);
+    // Wait up to 2.5s for old process to exit and release port
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      const alive = await httpRequest('GET', port, '/health', 500);
+      if (!alive.ok) break;
+    }
+    return handleAction({ ...msg, action: 'start' });
+  }
+
   if (action === 'start') {
     const existing = await httpRequest('GET', port, '/health', 1200);
     if (existing.ok) {

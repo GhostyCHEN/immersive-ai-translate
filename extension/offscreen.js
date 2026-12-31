@@ -142,6 +142,7 @@ async function startCapture(config) {
     stopped: false,
     chunks: [],
     samplesCount: 0,
+    preRollBuf: new Float32Array(0),
     hasSpeech: false,
     silenceMs: 0,
     inFlight: false,
@@ -151,10 +152,11 @@ async function startCapture(config) {
   activeSession = session;
 
   const sampleRate = audioCtx.sampleRate || 48000;
+  const PRE_ROLL_SAMPLES = Math.floor(sampleRate * 0.35);
   const SPEECH_RMS_THRESHOLD = 0.0075;
-  const MIN_SPEECH_SEC = 1.6;
-  const MAX_CLIP_SEC = 4.2;
-  const PAUSE_FLUSH_MS = 450;
+  const MIN_SPEECH_SEC = 1.5;
+  const MAX_CLIP_SEC = 4.0;
+  const PAUSE_FLUSH_MS = 420;
 
   async function processClip(samples16k) {
     if (session.stopped) return;
@@ -165,14 +167,61 @@ async function startCapture(config) {
     }
 
     session.inFlight = true;
+    const baseUrl = serverUrl.replace(/\/+$/, '');
     try {
       const audioBase64 = encodeWavBase64(samples16k);
-      const resp = await fetch(`${serverUrl.replace(/\/+$/, '')}/asr-translate`, {
+
+      // Stage 1: Fast local Whisper ASR only (~0.2s with hot whisper-server)
+      const asrResp = await fetch(`${baseUrl}/asr-only`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audioBase64, sourceLang }),
+      });
+      const asrData = await asrResp.json().catch(() => ({}));
+      if (!asrResp.ok) {
+        chrome.runtime.sendMessage({
+          type: 'OFFSCREEN_CAPTURE_ERROR',
+          tabId,
+          code: asrData.code || `HTTP_${asrResp.status}`,
+          error: asrData.error || '本地语音识别失败',
+        }).catch(() => {});
+        if (asrData.code === 'ASR_NOT_INSTALLED') {
+          stopActiveCapture();
+        }
+        return;
+      }
+
+      const original = String(asrData.original || '').trim();
+      if (!original || session.stopped) return;
+
+      // Immediately push Stage 1 Japanese/source text to screen!
+      chrome.runtime.sendMessage({
+        type: 'OFFSCREEN_CAPTION_RESULT',
+        tabId,
+        original,
+        translated: '',
+        interim: true,
+        durationMs: asrData.asrMs || 0,
+      }).catch(() => {});
+
+      // Stage 2: Translate with previous subtitle context via local agy
+      const langLabel =
+        sourceLang === 'ja'
+          ? '日语（视频口语字幕）'
+          : sourceLang === 'ko'
+            ? '韩语（视频字幕）'
+            : sourceLang === 'en'
+              ? '英语（视频字幕）'
+              : 'auto';
+
+      const trResp = await fetch(`${baseUrl}/translate/single`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          audioBase64,
-          sourceLang,
+          text: original,
+          targetLang: '简体中文',
+          sourceLang: langLabel,
+          style: 'subtitle',
           model,
           effort,
           contextTitle,
@@ -180,29 +229,28 @@ async function startCapture(config) {
           glossary,
         }),
       });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
+      const trData = await trResp.json().catch(() => ({}));
+      if (!trResp.ok) {
         chrome.runtime.sendMessage({
           type: 'OFFSCREEN_CAPTURE_ERROR',
           tabId,
-          code: data.code || `HTTP_${resp.status}`,
-          error: data.error || '实时语音听译失败',
+          code: trData.code || `HTTP_${trResp.status}`,
+          error: trData.error || '字幕翻译失败',
         }).catch(() => {});
-        if (data.code === 'ASR_NOT_INSTALLED') {
-          stopActiveCapture();
-        }
         return;
       }
 
-      if (data.original && data.translated) {
-        session.prevLines.push(`${data.original} -> ${data.translated}`);
+      const translated = String(trData.text || '').trim();
+      if (translated && !session.stopped) {
+        session.prevLines.push(`${original} -> ${translated}`);
         if (session.prevLines.length > 4) session.prevLines.shift();
         chrome.runtime.sendMessage({
           type: 'OFFSCREEN_CAPTION_RESULT',
           tabId,
-          original: data.original,
-          translated: data.translated,
-          durationMs: data.durationMs || 0,
+          original,
+          translated,
+          interim: false,
+          durationMs: (asrData.asrMs || 0) + (trData.durationMs || 0),
         }).catch(() => {});
       }
     } catch (err) {
@@ -234,6 +282,11 @@ async function startCapture(config) {
     const chunkMs = (copy.length / sampleRate) * 1000;
 
     if (rms >= SPEECH_RMS_THRESHOLD) {
+      if (!session.hasSpeech && session.preRollBuf.length > 0) {
+        // Prepend 0.35s pre-roll so the beginning of words is never clipped
+        session.chunks.push(session.preRollBuf);
+        session.samplesCount += session.preRollBuf.length;
+      }
       session.hasSpeech = true;
       session.silenceMs = 0;
     } else if (session.hasSpeech) {
@@ -245,19 +298,30 @@ async function startCapture(config) {
       session.samplesCount += copy.length;
       const clipSec = session.samplesCount / sampleRate;
 
-      const shouldFlush =
-        (clipSec >= MIN_SPEECH_SEC && session.silenceMs >= PAUSE_FLUSH_MS) ||
-        clipSec >= MAX_CLIP_SEC;
+      const forcedSplit = clipSec >= MAX_CLIP_SEC;
+      const pauseSplit = clipSec >= MIN_SPEECH_SEC && session.silenceMs >= PAUSE_FLUSH_MS;
 
-      if (shouldFlush) {
+      if (pauseSplit || forcedSplit) {
         const merged = concatFloat32(session.chunks);
-        session.chunks = [];
-        session.samplesCount = 0;
-        session.hasSpeech = false;
+        // Keep trailing 0.35s overlap when force-splitting continuous fast speech
+        const overlapTail =
+          forcedSplit && merged.length > PRE_ROLL_SAMPLES
+            ? merged.slice(merged.length - PRE_ROLL_SAMPLES)
+            : new Float32Array(0);
+        session.chunks = overlapTail.length > 0 ? [overlapTail] : [];
+        session.samplesCount = overlapTail.length;
+        session.hasSpeech = overlapTail.length > 0;
         session.silenceMs = 0;
         const downsampled = downsampleTo16k(merged, sampleRate);
         processClip(downsampled);
       }
+    } else {
+      // Maintain rolling 0.35s pre-roll buffer while waiting for speech onset
+      const combined = concatFloat32([session.preRollBuf, copy]);
+      session.preRollBuf =
+        combined.length > PRE_ROLL_SAMPLES
+          ? combined.slice(combined.length - PRE_ROLL_SAMPLES)
+          : combined;
     }
   };
 

@@ -66,6 +66,8 @@
     tripleSpaceTranslate: true,
     youtubeCaptions: true,
     subtitleSourceLang: 'auto',
+    liveCaptionScale: 1,
+    liveCaptionBottom: 52,
     batchSize: 6,
     glossary: '',
     autoDomains: [],
@@ -975,20 +977,32 @@
     }
   }
 
-  function speakEnglish(text, accent = 'en-US') {
+  function speakText(text, lang = 'en-US') {
     if (!text || !window.speechSynthesis) return;
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(String(text));
-      utter.lang = accent;
-      utter.rate = 0.94;
+      utter.lang = lang;
+      utter.rate = lang.startsWith('ja') ? 0.92 : 0.94;
+      const prefix = lang.split('-')[0];
       const voices = window.speechSynthesis.getVoices();
-      const preferred = voices.find((v) => v.lang === accent) || voices.find((v) => v.lang?.startsWith('en'));
+      const preferred =
+        voices.find((v) => v.lang === lang) ||
+        voices.find((v) => v.lang?.startsWith(prefix));
       if (preferred) utter.voice = preferred;
       window.speechSynthesis.speak(utter);
     } catch {
       // Best-effort speech synthesis
     }
+  }
+
+  function speakEnglish(text, accent = 'en-US') {
+    const isJa = /[\u3040-\u30ff]/.test(String(text || ''));
+    speakText(text, isJa ? 'ja-JP' : accent);
+  }
+
+  function isJapaneseSelection(text) {
+    return /[\u3040-\u30ff]/.test(String(text || ''));
   }
 
   function isEnglishSelection(text) {
@@ -999,12 +1013,16 @@
     return enChars >= 2 && enChars >= cjkChars * 2;
   }
 
+  function isStudyEligibleSelection(text) {
+    return isEnglishSelection(text) || isJapaneseSelection(text);
+  }
+
   function shouldOfferSelectionLookup(text) {
     const cleaned = String(text || '').trim();
     if (cleaned.length < 2 || cleaned.length > 2500) return false;
     if (/^(https?:\/\/|www\.|mailto:)/i.test(cleaned)) return false;
     if (/^[\d\s.,:%+\-–—/()[\]{}#$€£¥@!?'"`~^*=_|\\]+$/.test(cleaned)) return false;
-    if (isEnglishSelection(cleaned)) return true;
+    if (isStudyEligibleSelection(cleaned)) return true;
     return shouldTranslateText(cleaned);
   }
 
@@ -1069,6 +1087,7 @@
       const firstEx = card.examples?.[0] || {};
       const autoEntry = {
         word: card.word,
+        lang: card.lang || (isJapaneseSelection(card.word) ? 'ja' : 'en'),
         phonetic: card.phonetic || '',
         pos: card.pos || '',
         meaning: card.contextMeaning || card.commonMeanings?.[0] || '',
@@ -1112,20 +1131,29 @@
         metaRow.appendChild(ph);
       }
 
-      const usBtn = document.createElement('button');
-      usBtn.className = 'iat-tts-btn';
-      usBtn.textContent = '🔊 美';
-      usBtn.title = '美式发音';
-      usBtn.onclick = () => speakEnglish(card.word, 'en-US');
+      if (card.lang === 'ja' || isJapaneseSelection(card.word)) {
+        const jaBtn = document.createElement('button');
+        jaBtn.className = 'iat-tts-btn';
+        jaBtn.textContent = '🔊 日语';
+        jaBtn.title = '日语朗读';
+        jaBtn.onclick = () => speakText(card.word, 'ja-JP');
+        metaRow.appendChild(jaBtn);
+      } else {
+        const usBtn = document.createElement('button');
+        usBtn.className = 'iat-tts-btn';
+        usBtn.textContent = '🔊 美';
+        usBtn.title = '美式发音';
+        usBtn.onclick = () => speakText(card.word, 'en-US');
 
-      const ukBtn = document.createElement('button');
-      ukBtn.className = 'iat-tts-btn';
-      ukBtn.textContent = '🔊 英';
-      ukBtn.title = '英式发音';
-      ukBtn.onclick = () => speakEnglish(card.word, 'en-GB');
+        const ukBtn = document.createElement('button');
+        ukBtn.className = 'iat-tts-btn';
+        ukBtn.textContent = '🔊 英';
+        ukBtn.title = '英式发音';
+        ukBtn.onclick = () => speakText(card.word, 'en-GB');
 
-      metaRow.appendChild(usBtn);
-      metaRow.appendChild(ukBtn);
+        metaRow.appendChild(usBtn);
+        metaRow.appendChild(ukBtn);
+      }
       head.appendChild(metaRow);
       body.appendChild(head);
 
@@ -1323,7 +1351,8 @@
     const cleaned = String(text || '').trim();
     if (!cleaned) return;
 
-    const useStudyCard = Boolean(settings.studyMode !== false && isEnglishSelection(cleaned));
+    const useStudyCard = Boolean(settings.studyMode !== false && isStudyEligibleSelection(cleaned));
+    const isJaCard = isJapaneseSelection(cleaned);
 
     const pop = document.createElement('div');
     pop.className = `iat-popover${useStudyCard ? ' iat-popover-study' : ''}`;
@@ -1331,7 +1360,11 @@
 
     const header = document.createElement('div');
     header.className = 'iat-popover-header';
-    header.innerHTML = useStudyCard ? '<span>英语精学词典</span>' : '<span>沉浸 AI 翻译</span>';
+    header.innerHTML = useStudyCard
+      ? isJaCard
+        ? '<span>日语精学词典</span>'
+        : '<span>英语精学词典</span>'
+      : '<span>沉浸 AI 翻译</span>';
 
     const actions = document.createElement('div');
     actions.className = 'iat-popover-actions';
@@ -1438,7 +1471,7 @@
 
       currentSelectionText = text;
       currentSelectionContext = extractSelectionContext(sel);
-      const isStudy = settings.studyMode !== false && isEnglishSelection(text);
+      const isStudy = settings.studyMode !== false && isStudyEligibleSelection(text);
 
       // Option/Alt + double-click opens English study card directly!
       if (e.detail >= 2 && e.altKey) {
@@ -2932,6 +2965,14 @@
     }
   }
 
+  function applyLiveCaptionStyle() {
+    if (!liveBarEl) return;
+    const scale = Math.max(0.75, Math.min(1.6, Number(settings.liveCaptionScale) || 1));
+    const bottom = Math.max(16, Math.min(260, Number(settings.liveCaptionBottom) || 52));
+    liveBarEl.style.setProperty('--iat-live-scale', String(scale));
+    liveBarEl.style.bottom = `${bottom}px`;
+  }
+
   function ensureLiveAsrOverlay(sourceLang = 'ja') {
     const mountRoot = document.fullscreenElement || document.body;
     if (!mountRoot) return;
@@ -2951,6 +2992,7 @@
       liveBarEl.appendChild(liveTransEl);
       mountRoot.appendChild(liveBarEl);
     }
+    applyLiveCaptionStyle();
 
     if (!livePillEl || !livePillEl.isConnected || livePillEl.parentElement !== mountRoot) {
       if (livePillEl) livePillEl.remove();
@@ -2960,7 +3002,43 @@
 
       const langName = sourceLang === 'ja' ? '日语' : sourceLang === 'ko' ? '韩语' : sourceLang === 'en' ? '英语' : '多语';
       const label = document.createElement('span');
-      label.innerHTML = `<span class="iat-live-dot"></span> ${langName}实时听译中`;
+      label.innerHTML = `<span class="iat-live-dot"></span> ${langName}实时听译`;
+
+      const adjustSetting = async (partial) => {
+        const resp = await sendMessage({ type: 'SAVE_SETTINGS', settings: partial });
+        if (resp?.ok) {
+          settings = resp.settings;
+          applyLiveCaptionStyle();
+        }
+      };
+
+      const smallerBtn = document.createElement('button');
+      smallerBtn.className = 'iat-live-ctrl';
+      smallerBtn.textContent = 'A-';
+      smallerBtn.title = '缩小字幕';
+      smallerBtn.onclick = () =>
+        adjustSetting({ liveCaptionScale: Math.max(0.75, Number(((settings.liveCaptionScale || 1) - 0.1).toFixed(2))) });
+
+      const biggerBtn = document.createElement('button');
+      biggerBtn.className = 'iat-live-ctrl';
+      biggerBtn.textContent = 'A+';
+      biggerBtn.title = '放大字幕';
+      biggerBtn.onclick = () =>
+        adjustSetting({ liveCaptionScale: Math.min(1.6, Number(((settings.liveCaptionScale || 1) + 0.1).toFixed(2))) });
+
+      const upBtn = document.createElement('button');
+      upBtn.className = 'iat-live-ctrl';
+      upBtn.textContent = '↑';
+      upBtn.title = '上移字幕位置';
+      upBtn.onclick = () =>
+        adjustSetting({ liveCaptionBottom: Math.min(260, (Number(settings.liveCaptionBottom) || 52) + 20) });
+
+      const downBtn = document.createElement('button');
+      downBtn.className = 'iat-live-ctrl';
+      downBtn.textContent = '↓';
+      downBtn.title = '下移字幕位置';
+      downBtn.onclick = () =>
+        adjustSetting({ liveCaptionBottom: Math.max(16, (Number(settings.liveCaptionBottom) || 52) - 20) });
 
       const stopBtn = document.createElement('button');
       stopBtn.className = 'iat-live-stop';
@@ -2968,22 +3046,32 @@
       stopBtn.onclick = () => sendMessage({ type: 'STOP_LIVE_ASR' });
 
       livePillEl.appendChild(label);
+      livePillEl.appendChild(smallerBtn);
+      livePillEl.appendChild(biggerBtn);
+      livePillEl.appendChild(upBtn);
+      livePillEl.appendChild(downBtn);
       livePillEl.appendChild(stopBtn);
       mountRoot.appendChild(livePillEl);
     }
   }
 
-  function renderLiveAsrCaption(original, translated) {
+  function renderLiveAsrCaption(original, translated, interim = false) {
     ensureLiveAsrOverlay();
     if (!liveBarEl || !liveOrigEl || !liveTransEl) return;
     liveOrigEl.textContent = original || '';
-    liveTransEl.textContent = translated || '';
+    if (interim && !translated) {
+      liveTransEl.textContent = '译文生成中…';
+      liveTransEl.classList.add('iat-live-interim');
+    } else {
+      liveTransEl.textContent = translated || '';
+      liveTransEl.classList.remove('iat-live-interim');
+    }
     liveBarEl.classList.remove('iat-hidden');
 
     if (liveFadeTimer) clearTimeout(liveFadeTimer);
     liveFadeTimer = setTimeout(() => {
       if (liveBarEl) liveBarEl.classList.add('iat-hidden');
-    }, 7500);
+    }, 8000);
   }
 
   document.addEventListener('fullscreenchange', () => {
@@ -3176,7 +3264,7 @@
 
       case 'LIVE_CAPTION_UPDATE': {
         if (IS_TOP_FRAME) {
-          renderLiveAsrCaption(msg.original, msg.translated);
+          renderLiveAsrCaption(msg.original, msg.translated, Boolean(msg.interim));
         }
         sendResponse({ ok: true });
         break;

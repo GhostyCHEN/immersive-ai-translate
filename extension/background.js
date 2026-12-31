@@ -27,6 +27,8 @@ const DEFAULT_SETTINGS = {
   tripleSpaceTranslate: true,
   youtubeCaptions: true,
   subtitleSourceLang: 'auto', // 'auto' | 'ja' | 'en' | 'ko'
+  liveCaptionScale: 1,
+  liveCaptionBottom: 52,
   batchSize: 6,
   glossary: '',
   autoDomains: [],
@@ -61,6 +63,7 @@ async function saveWordbookEntry(entry) {
   const next = [
     {
       word: String(entry.word || '').trim(),
+      lang: String(entry.lang || existing?.lang || 'en'),
       phonetic: String(entry.phonetic || existing?.phonetic || ''),
       pos: String(entry.pos || existing?.pos || ''),
       meaning: String(entry.meaning || existing?.meaning || ''),
@@ -440,6 +443,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return resp;
       }
 
+      case 'RESTART_LOCAL_SERVER': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(msg.serverUrl || settings.serverUrl);
+        const resp = await sendNativeHost({ action: 'restart', serverUrl: baseUrl });
+        return resp;
+      }
+
       case 'TRANSLATE_BATCH': {
         const settings = await getSettings();
         const baseUrl = normalizeServerUrl(settings.serverUrl);
@@ -600,6 +610,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               type: 'LIVE_CAPTION_UPDATE',
               original: msg.original,
               translated: msg.translated,
+              interim: Boolean(msg.interim),
               durationMs: msg.durationMs || 0,
             })
             .catch(() => {});

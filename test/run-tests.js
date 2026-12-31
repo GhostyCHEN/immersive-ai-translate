@@ -52,6 +52,21 @@ if (prompt.includes('<ARTICLE>')) {
   }));
   process.exit(0);
 }
+if (prompt.includes('"mode": "word"') && prompt.includes('"lang": "ja"')) {
+  console.log(JSON.stringify({
+    mode: 'word',
+    lang: 'ja',
+    word: '大丈夫',
+    phonetic: 'だいじょうぶ · daijōbu',
+    pos: '形容动词 · N5',
+    contextMeaning: '没关系、不要紧',
+    commonMeanings: ['没问题；放心'],
+    memoryTip: '原指“大丈夫（可靠稳重）”，引申为靠得住、没问题',
+    collocations: ['大丈夫ですか - 您没事吧'],
+    examples: [{ en: '大丈夫、なんとかなるよ。', zh: '没关系，总会有办法的。' }]
+  }));
+  process.exit(0);
+}
 if (prompt.includes('"mode": "word"')) {
   console.log(JSON.stringify({
     mode: 'word',
@@ -260,6 +275,15 @@ async function testNativeHostPing() {
       assert.equal(s.status, 200);
       assert.equal(s.json.card.mode, 'sentence');
       assert.equal(s.json.card.keyVocab.length, 1);
+
+      const jaWord = await callHandler('POST', '/study', {
+        text: '大丈夫だよ',
+        contextSentence: '大丈夫だよ、心配しないで。',
+        model: 'auto-fast',
+      });
+      assert.equal(jaWord.status, 200);
+      assert.equal(jaWord.json.card.lang, 'ja');
+      assert.equal(jaWord.json.card.word, '大丈夫');
     });
 
     await run('POST /extract-vocab (AI article vocab + TL;DR)', async () => {
@@ -272,10 +296,18 @@ async function testNativeHostPing() {
       assert.equal(ex.json.items.length, 1);
     });
 
-    await run('POST /asr-translate (Japanese audio WAV -> Whisper ASR -> agy subtitle)', async () => {
+    await run('POST /asr-only & /asr-translate (2-stage Japanese live ASR)', async () => {
       assert.equal(srv.cleanAsrTranscript('ご視聴ありがとうございました'), '');
       assert.equal(srv.cleanAsrTranscript('[00:00.000 --> 00:02.000] すごいですね'), 'すごいですね');
       const dummyWav = Buffer.alloc(3200, 1).toString('base64');
+
+      const only = await callHandler('POST', '/asr-only', {
+        audioBase64: dummyWav,
+        sourceLang: 'ja',
+      });
+      assert.equal(only.status, 200);
+      assert.equal(only.json.original, '今日は本当にいい天気ですね');
+
       const asr = await callHandler('POST', '/asr-translate', {
         audioBase64: dummyWav,
         sourceLang: 'ja',
