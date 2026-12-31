@@ -298,10 +298,11 @@ async function testNativeHostPing() {
     console.log(`\nALL ${results.length} TESTS PASSED!`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    process.exit(0);
   }
-})().catch((err) => {
-  console.error('\nTEST SUITE FAILED:', err);
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-  process.exit(1);
-});
+})().then(
+  () => process.exit(0),
+  (err) => {
+    console.error('\nTEST SUITE FAILED:', err);
+    process.exit(1);
+  }
+);

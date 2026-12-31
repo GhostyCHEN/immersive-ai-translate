@@ -136,8 +136,12 @@ const WHISPER_MODEL_DIR = path.join(CACHE_DIR, 'whisper');
 fs.mkdirSync(WHISPER_MODEL_DIR, { recursive: true });
 
 function findWhisperModelFile() {
-  if (process.env.WHISPER_MODEL && fileExistsExecutable(process.env.WHISPER_MODEL)) {
-    return process.env.WHISPER_MODEL;
+  if (process.env.WHISPER_MODEL) {
+    try {
+      if (fs.existsSync(process.env.WHISPER_MODEL) && fs.statSync(process.env.WHISPER_MODEL).isFile()) {
+        return process.env.WHISPER_MODEL;
+      }
+    } catch {}
   }
   const home = os.homedir();
   const searchDirs = [
