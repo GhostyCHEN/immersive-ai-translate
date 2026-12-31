@@ -69,9 +69,10 @@ const m = prompt.match(/<INPUT_JSON>\\s*([\\s\\S]*?)\\s*<\\/INPUT_JSON>/);
 const obj = JSON.parse(m[1]);
 const isEn = prompt.includes('English');
 const hasG = prompt.includes('Agent => 智能体');
+const isJaSub = prompt.includes('影视与视频字幕组') && prompt.includes('前一句字幕上文');
 const out = {};
 for (const [k, v] of Object.entries(obj)) {
-  out[k] = (isEn ? '[EN:' : '[ZH:') + model + (hasG ? '+G' : '') + ']' + v;
+  out[k] = (isJaSub ? '[JA-SUB:' : isEn ? '[EN:' : '[ZH:') + model + (hasG ? '+G' : '') + ']' + v;
 }
 console.log(JSON.stringify(out));
 `,
@@ -212,6 +213,18 @@ async function testNativeHostPing() {
       });
       assert.equal(en.status, 200);
       assert.ok(en.json.text.startsWith('[EN:gemini-helium-high]'));
+    });
+
+    await run('POST /translate/single (Japanese video subtitle with prevContext)', async () => {
+      const ja = await callHandler('POST', '/translate/single', {
+        text: '大丈夫、なんとかなるよ',
+        sourceLang: '日语（视频口语字幕）',
+        style: 'subtitle',
+        prevContext: '本当に間に合うかな？ -> 真的来得及吗？',
+        model: 'auto-fast',
+      });
+      assert.equal(ja.status, 200);
+      assert.ok(ja.json.text.startsWith('[JA-SUB:gemini-helium-low]'));
     });
 
     await run('POST /study (word mode, sentence mode, cache hit)', async () => {

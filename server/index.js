@@ -408,6 +408,8 @@ const STYLE_INSTRUCTIONS = {
     '翻译成严谨、客观、逻辑严密的学术论文风格简体中文，用词准确规范。',
   casual:
     '翻译成轻松、口语化、像中文母语者在社交平台交流一样自然的简体中文。',
+  subtitle:
+    '你是专业影视与视频字幕组译员。请将视频字幕（可能是日语、英语、韩语等）翻译成简短、自然、口语化、适合屏幕快速阅读的简体中文字幕。日语字幕请特别注意结合上文补全省略的主语，地道意译口语词/敬语/感叹词（如 やばい、なるほど、お疲れ様、しょうがない 等），不要加括号解释或多余标点。',
 };
 
 function parseGlossaryLines(glossaryText) {
@@ -432,8 +434,15 @@ function buildPrompt(items, options) {
     ? 'Translate into natural, idiomatic, clear English suitable for developer comments, emails, or social posts.'
     : STYLE_INSTRUCTIONS[options.style] || STYLE_INSTRUCTIONS.natural;
   const contextLine = options.contextTitle
-    ? `当前网页标题（仅供理解语境，无需翻译标题本身）：${options.contextTitle.slice(0, 120)}`
+    ? `当前网页/视频标题（仅供理解语境，无需翻译标题本身）：${options.contextTitle.slice(0, 120)}`
     : '';
+  const prevContextLine = options.prevContext
+    ? `前一句字幕上文（仅供结合语境、补全日语/口语省略主语，无需重复翻译上文）：${String(options.prevContext).slice(0, 200)}`
+    : '';
+  const sourceHintLine =
+    options.sourceLang && options.sourceLang !== 'auto'
+      ? `原文语言提示：${options.sourceLang}`
+      : '';
 
   const glossaryEntries = parseGlossaryLines(options.glossary);
   const glossaryBlock =
@@ -450,7 +459,9 @@ function buildPrompt(items, options) {
   const fullPrompt = [
     `你是一个专业网页沉浸式翻译引擎。请将下面待翻译 JSON 对象中的每一条文本翻译为${targetLang}。`,
     styleDesc,
+    sourceHintLine,
     contextLine,
+    prevContextLine,
     glossaryBlock,
     '严格要求：',
     `1. 只输出一个合法的 JSON 对象，保持与输入完全相同的 key（id 字符串），value 为对应的${targetLang}译文（字符串）。`,
@@ -756,6 +767,8 @@ async function translateBatch(items, options) {
   const effectiveModel = await resolveEffectiveModel(options.model || 'default');
   const effort = options.effort || 'low';
   const contextTitle = options.contextTitle || '';
+  const prevContext = String(options.prevContext || '').trim().slice(0, 200);
+  const sourceLang = String(options.sourceLang || 'auto').trim();
   const glossary = String(options.glossary || '').trim();
   const glossaryHash = glossary
     ? crypto.createHash('sha1').update(glossary).digest('hex').slice(0, 8)
@@ -775,7 +788,7 @@ async function translateBatch(items, options) {
       continue;
     }
 
-    const key = cache.makeKey(text, targetLang, `${style}|${glossaryHash}`, effectiveModel);
+    const key = cache.makeKey(text, targetLang, `${style}|${sourceLang}|${glossaryHash}`, effectiveModel);
     const cachedVal = cache.get(key);
     if (cachedVal !== undefined) {
       stats.cacheHits += 1;
@@ -816,7 +829,9 @@ async function translateBatch(items, options) {
         const { fullPrompt } = buildPrompt(missing, {
           targetLang,
           style,
+          sourceLang,
           contextTitle,
+          prevContext,
           glossary,
         });
         const raw = await invokeCli({ fullPrompt, model: effectiveModel, effort });
@@ -1329,10 +1344,12 @@ async function handleRequest(req, res) {
       }
       const data = await translateBatch([{ id: '0', text }], {
         targetLang: body.targetLang || '简体中文',
+        sourceLang: body.sourceLang || 'auto',
         style: body.style || 'natural',
         model: body.model || 'default',
         effort: body.effort || 'low',
         contextTitle: body.contextTitle || '',
+        prevContext: body.prevContext || '',
         glossary: body.glossary || '',
       });
       return sendJson(res, 200, {

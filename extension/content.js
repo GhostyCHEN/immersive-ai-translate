@@ -64,6 +64,7 @@
     studyMode: true,
     tripleSpaceTranslate: true,
     youtubeCaptions: true,
+    subtitleSourceLang: 'auto',
     batchSize: 6,
     glossary: '',
     autoDomains: [],
@@ -2567,104 +2568,280 @@
   );
 
   // -------------------------------------------------------------------------
-  // YouTube Real-Time Bilingual Captions Overlay (v1.9.0)
+  // Multi-Platform Video Bilingual Captions Overlay (Japanese / English / etc.)
+  // Supports YouTube, Bilibili, Netflix, Niconico, Coursera, Vimeo & HTML5 <track>
   // -------------------------------------------------------------------------
 
-  const ytCaptionCache = new Map();
-  let ytCaptionObserver = null;
-  let ytCaptionDebounce = null;
-  let ytLastSourceText = '';
-  let ytOverlayEl = null;
+  const videoCaptionCache = new Map();
+  let videoCaptionObserver = null;
+  let videoCaptionDebounce = null;
+  let videoLastSourceText = '';
+  let videoPrevContextLines = [];
+  let videoDetectedLang = ''; // 'ja' | 'en' | 'ko' | ''
+  let videoLastUrl = window.location.href;
+  let videoOverlayEl = null;
+  const boundTextTracks = new WeakSet();
 
-  function removeYouTubeOverlay() {
-    if (ytOverlayEl) {
-      ytOverlayEl.remove();
-      ytOverlayEl = null;
+  const PLATFORM_CAPTION_RULES = [
+    {
+      host: /(^|\.)youtube\.com$/i,
+      player: '#movie_player, .html5-video-player',
+      caption: '.ytp-caption-window-container .ytp-caption-segment',
+    },
+    {
+      host: /(^|\.)bilibili\.com$/i,
+      player: '.bpx-player-video-area, .bilibili-player-video-wrap',
+      caption: '.bpx-player-subtitle-panel-text, .bilibili-player-video-subtitle .subtitle-item-text',
+    },
+    {
+      host: /(^|\.)netflix\.com$/i,
+      player: '.watch-video--player-view, .NFPlayer',
+      caption: '.player-timedtext-text-container',
+    },
+    {
+      host: /(^|\.)nicovideo\.jp$/i,
+      player: '.VideoContainer, .MainVideoPlayer',
+      caption: '.CaptionContainer, [class*="Subtitle"]',
+    },
+    {
+      host: /(^|\.)(coursera\.org|udemy\.com|vimeo\.com|edx\.org|twitch\.tv)$/i,
+      player: '.vjs-tech, .vp-video-wrapper, [data-purpose="video-display"], .video-player__container',
+      caption: '.vjs-text-track-cue, .vp-captions, [data-purpose="captions-cue-text"]',
+    },
+  ];
+
+  function getActiveVideoPlatformRule() {
+    const host = window.location.hostname;
+    return PLATFORM_CAPTION_RULES.find((r) => r.host.test(host)) || null;
+  }
+
+  function removeVideoOverlay() {
+    if (videoOverlayEl) {
+      videoOverlayEl.remove();
+      videoOverlayEl = null;
     }
   }
 
-  function ensureYouTubeOverlay() {
-    const player = document.querySelector('#movie_player, .html5-video-player');
-    if (!player) return null;
-    if (ytOverlayEl && ytOverlayEl.isConnected) return ytOverlayEl;
+  function resetVideoCaptionSession() {
+    videoLastSourceText = '';
+    videoPrevContextLines = [];
+    videoDetectedLang = '';
+    videoLastUrl = window.location.href;
+    if (videoOverlayEl) videoOverlayEl.classList.add('iat-hidden');
+  }
+
+  function findVideoOverlayHost(preferredEl = null) {
+    if (preferredEl && preferredEl.isConnected) return preferredEl;
+    const rule = getActiveVideoPlatformRule();
+    if (rule) {
+      const player = document.querySelector(rule.player);
+      if (player) return player;
+    }
+    const video = document.querySelector('video');
+    if (video?.parentElement) {
+      const cs = window.getComputedStyle(video.parentElement);
+      if (cs.position === 'static') {
+        video.parentElement.style.position = 'relative';
+      }
+      return video.parentElement;
+    }
+    return null;
+  }
+
+  function ensureVideoOverlay(preferredHost = null) {
+    const host = findVideoOverlayHost(preferredHost);
+    if (!host) return null;
+    if (videoOverlayEl && videoOverlayEl.isConnected && videoOverlayEl.parentElement === host) {
+      return videoOverlayEl;
+    }
+    removeVideoOverlay();
     const div = document.createElement('div');
     div.className = 'iat-yt-caption iat-hidden';
     div.setAttribute('translate', 'no');
-    player.appendChild(div);
-    ytOverlayEl = div;
+    host.appendChild(div);
+    videoOverlayEl = div;
     return div;
   }
 
-  async function syncYouTubeCaption() {
+  function detectCaptionLanguage(text) {
+    const configured = settings.subtitleSourceLang || 'auto';
+    if (configured === 'ja') return { lang: 'ja', label: '日语（视频口语字幕）' };
+    if (configured === 'en') return { lang: 'en', label: '英语（视频字幕）' };
+    if (configured === 'ko') return { lang: 'ko', label: '韩语（视频字幕）' };
+
+    if (/[\u3040-\u30ff]/.test(text)) {
+      videoDetectedLang = 'ja';
+      return { lang: 'ja', label: '日语（视频口语字幕）' };
+    }
+    if (/[\uac00-\ud7af]/.test(text)) {
+      videoDetectedLang = 'ko';
+      return { lang: 'ko', label: '韩语（视频字幕）' };
+    }
+    if (/[A-Za-z]{2,}/.test(text)) {
+      if (!videoDetectedLang) videoDetectedLang = 'en';
+      return { lang: 'en', label: '英语（视频字幕）' };
+    }
+    // If previous cues on this video were Japanese, short pure-Kanji lines (e.g. 大丈夫 / 了解 / 本当)
+    // should still be translated as Japanese!
+    if (videoDetectedLang === 'ja' && /[\u4e00-\u9fff]/.test(text)) {
+      return { lang: 'ja', label: '日语（视频口语字幕）' };
+    }
+    return { lang: '', label: 'auto' };
+  }
+
+  function shouldTranslateCaptionLine(raw) {
+    const text = String(raw || '').trim();
+    if (!text || text.length < 1 || text.length > 350) return false;
+    if (/^[\d\s.,:%+\-–—/()[\]{}♪♫★☆!?\u3000]+$/.test(text)) return false;
+
+    const configured = settings.subtitleSourceLang || 'auto';
+    if (configured === 'ja') {
+      return /[\u3040-\u30ff\u4e00-\u9fffA-Za-z]/.test(text);
+    }
+    if (configured === 'ko') {
+      return /[\uac00-\ud7af\u4e00-\u9fffA-Za-z]/.test(text);
+    }
+    if (configured === 'en') {
+      return /[A-Za-z]{2,}/.test(text);
+    }
+
+    // Auto mode: Japanese Kana, Korean Hangul, Japanese session Kanji, or English/foreign text
+    if (/[\u3040-\u30ff\uac00-\ud7af]/.test(text)) return true;
+    if (videoDetectedLang === 'ja' && /[\u4e00-\u9fff]/.test(text)) return true;
+    return isEnglishSelection(text) || shouldTranslateText(text);
+  }
+
+  async function translateAndRenderVideoCaption(rawText, preferredHost = null) {
     if (settings.youtubeCaptions === false || isDomainBlocked()) {
-      removeYouTubeOverlay();
+      removeVideoOverlay();
       return;
     }
-    const segs = document.querySelectorAll('.ytp-caption-window-container .ytp-caption-segment');
-    const raw = Array.from(segs)
-      .map((s) => (s.textContent || '').trim())
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
 
+    if (window.location.href !== videoLastUrl) {
+      resetVideoCaptionSession();
+    }
+
+    const raw = String(rawText || '').replace(/\s+/g, ' ').trim();
     if (!raw) {
-      if (ytOverlayEl) ytOverlayEl.classList.add('iat-hidden');
-      ytLastSourceText = '';
+      if (videoOverlayEl) videoOverlayEl.classList.add('iat-hidden');
+      videoLastSourceText = '';
       return;
     }
 
-    if (raw === ytLastSourceText) return;
-    if (!isEnglishSelection(raw) && !shouldTranslateText(raw)) return;
-    ytLastSourceText = raw;
+    if (raw === videoLastSourceText) return;
+    if (!shouldTranslateCaptionLine(raw)) return;
 
-    const overlay = ensureYouTubeOverlay();
+    const { lang, label } = detectCaptionLanguage(raw);
+    videoLastSourceText = raw;
+
+    const overlay = ensureVideoOverlay(preferredHost);
     if (!overlay) return;
 
-    if (ytCaptionCache.has(raw)) {
-      overlay.textContent = ytCaptionCache.get(raw);
+    const cacheKey = `${lang || 'auto'}|${raw}`;
+    if (videoCaptionCache.has(cacheKey)) {
+      overlay.textContent = videoCaptionCache.get(cacheKey);
       overlay.classList.remove('iat-hidden');
       return;
     }
 
     const reqText = raw;
+    const prevContext = videoPrevContextLines.slice(-2).join(' / ');
     const resp = await sendMessage({
       type: 'TRANSLATE_SINGLE',
       text: reqText,
-      style: 'casual',
+      sourceLang: label,
+      style: 'subtitle',
+      prevContext,
       contextTitle: document.title || '',
     });
 
     if (resp?.ok && resp.text) {
-      ytCaptionCache.set(reqText, resp.text);
-      if (ytCaptionCache.size > 400) {
-        const firstKey = ytCaptionCache.keys().next().value;
-        ytCaptionCache.delete(firstKey);
+      videoCaptionCache.set(cacheKey, resp.text);
+      if (videoCaptionCache.size > 500) {
+        const firstKey = videoCaptionCache.keys().next().value;
+        videoCaptionCache.delete(firstKey);
       }
-      if (ytLastSourceText === reqText && overlay.isConnected) {
+      videoPrevContextLines.push(`${reqText} -> ${resp.text}`);
+      if (videoPrevContextLines.length > 4) videoPrevContextLines.shift();
+
+      if (videoLastSourceText === reqText && overlay.isConnected) {
         overlay.textContent = resp.text;
         overlay.classList.remove('iat-hidden');
       }
     }
   }
 
-  function setupYouTubeCaptions() {
-    if (!/(^|\.)youtube\.com$/i.test(window.location.hostname)) return;
-    if (ytCaptionObserver) return;
+  function syncDomVideoCaption() {
+    const rule = getActiveVideoPlatformRule();
+    if (!rule) return;
+    const segs = document.querySelectorAll(rule.caption);
+    const raw = Array.from(segs)
+      .map((s) => (s.textContent || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    translateAndRenderVideoCaption(raw);
+  }
 
-    ytCaptionObserver = new MutationObserver(() => {
+  function bindHtml5VideoTextTracks() {
+    document.querySelectorAll('video').forEach((video) => {
+      const tracks = video.textTracks;
+      if (!tracks) return;
+      for (let i = 0; i < tracks.length; i++) {
+        const track = tracks[i];
+        if (boundTextTracks.has(track)) continue;
+        boundTextTracks.add(track);
+        const langAttr = String(track.language || '').toLowerCase();
+        if (langAttr.startsWith('ja') && !videoDetectedLang) {
+          videoDetectedLang = 'ja';
+        } else if (langAttr.startsWith('ko') && !videoDetectedLang) {
+          videoDetectedLang = 'ko';
+        }
+        track.addEventListener('cuechange', () => {
+          if (settings.youtubeCaptions === false || isDomainBlocked()) return;
+          if (track.mode !== 'showing') return;
+          const active = track.activeCues;
+          if (!active || active.length === 0) {
+            if (videoOverlayEl) videoOverlayEl.classList.add('iat-hidden');
+            videoLastSourceText = '';
+            return;
+          }
+          const cueText = Array.from(active)
+            .map((c) => String(c.text || '').replace(/<[^>]+>/g, '').trim())
+            .filter(Boolean)
+            .join(' ');
+          if (langAttr.startsWith('ja')) videoDetectedLang = 'ja';
+          translateAndRenderVideoCaption(cueText, video.parentElement);
+        });
+      }
+    });
+  }
+
+  function setupVideoBilingualCaptions() {
+    if (videoCaptionObserver) return;
+
+    const rule = getActiveVideoPlatformRule();
+    bindHtml5VideoTextTracks();
+
+    if (/(^|\.)youtube\.com$/i.test(window.location.hostname)) {
+      window.addEventListener('yt-navigate-finish', () => resetVideoCaptionSession());
+    }
+
+    videoCaptionObserver = new MutationObserver(() => {
       if (settings.youtubeCaptions === false || isDomainBlocked()) {
-        removeYouTubeOverlay();
+        removeVideoOverlay();
         return;
       }
-      if (ytCaptionDebounce) clearTimeout(ytCaptionDebounce);
-      ytCaptionDebounce = setTimeout(() => {
-        ytCaptionDebounce = null;
-        syncYouTubeCaption();
-      }, 280);
+      if (videoCaptionDebounce) clearTimeout(videoCaptionDebounce);
+      videoCaptionDebounce = setTimeout(() => {
+        videoCaptionDebounce = null;
+        if (rule) syncDomVideoCaption();
+        else bindHtml5VideoTextTracks();
+      }, 240);
     });
 
-    ytCaptionObserver.observe(document.body, {
+    videoCaptionObserver.observe(document.body, {
       childList: true,
       subtree: true,
       characterData: true,
@@ -2888,7 +3065,7 @@
     createFloatingButton();
     createVocabDrawer();
     scheduleVocabHighlight();
-    setupYouTubeCaptions();
+    setupVideoBilingualCaptions();
 
     // Auto-translate if current domain is in user's autoDomains list and not blocked
     const host = window.location.hostname;

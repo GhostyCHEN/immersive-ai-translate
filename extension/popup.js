@@ -89,6 +89,7 @@ function renderSettingsUI() {
   $('studyModeToggle').checked = settings.studyMode !== false;
   $('tripleSpaceToggle').checked = settings.tripleSpaceTranslate !== false;
   $('youtubeCaptionsToggle').checked = settings.youtubeCaptions !== false;
+  $('subtitleLangSelect').value = settings.subtitleSourceLang || 'auto';
   $('serverUrlInput').value = settings.serverUrl || 'http://127.0.0.1:17865';
   $('batchSizeInput').value = settings.batchSize || 6;
   $('glossaryInput').value = settings.glossary || '';
@@ -445,6 +446,9 @@ async function init() {
   );
   $('youtubeCaptionsToggle').addEventListener('change', (e) =>
     updateSetting({ youtubeCaptions: e.target.checked })
+  );
+  $('subtitleLangSelect').addEventListener('change', (e) =>
+    updateSetting({ subtitleSourceLang: e.target.value })
   );
 
   $('exportBackupBtn').addEventListener('click', () => {

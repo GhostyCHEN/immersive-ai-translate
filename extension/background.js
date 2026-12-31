@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = {
   studyMode: true,
   tripleSpaceTranslate: true,
   youtubeCaptions: true,
+  subtitleSourceLang: 'auto', // 'auto' | 'ja' | 'en' | 'ko'
   batchSize: 6,
   glossary: '',
   autoDomains: [],
@@ -388,10 +389,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: JSON.stringify({
             text: msg.text,
             targetLang: msg.targetLang || '简体中文',
+            sourceLang: msg.sourceLang || 'auto',
             style: resolvedStyle,
             model: msg.model || settings.model,
             effort: msg.effort || settings.effort,
             contextTitle: msg.contextTitle || '',
+            prevContext: msg.prevContext || '',
             glossary: settings.glossary || '',
           }),
         });
