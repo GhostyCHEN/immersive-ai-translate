@@ -85,23 +85,38 @@ function renderSettingsUI() {
   $('showFloatingToggle').checked = Boolean(settings.showFloatingButton);
   $('hoverToggle').checked = Boolean(settings.hoverTranslate);
   $('selectionToggle').checked = Boolean(settings.selectionTranslate);
+  $('tripleSpaceToggle').checked = settings.tripleSpaceTranslate !== false;
   $('serverUrlInput').value = settings.serverUrl || 'http://127.0.0.1:17865';
   $('batchSizeInput').value = settings.batchSize || 6;
+  $('glossaryInput').value = settings.glossary || '';
 
   if (currentHost) {
     $('autoDomainRow').classList.remove('hidden');
     $('autoDomainLabel').textContent = `自动翻译 ${currentHost}`;
     $('autoDomainToggle').checked = Array.isArray(settings.autoDomains)
       && settings.autoDomains.includes(currentHost);
+
+    $('blockDomainRow').classList.remove('hidden');
+    $('blockDomainLabel').textContent = `屏蔽 ${currentHost}（不显示悬浮球）`;
+    $('blockDomainToggle').checked = Array.isArray(settings.blockedDomains)
+      && settings.blockedDomains.includes(currentHost);
   } else {
     $('autoDomainRow').classList.add('hidden');
+    $('blockDomainRow').classList.add('hidden');
   }
 }
 
-function populateModels(models) {
+function populateModels(models, recommendedFastModel = '') {
   const select = $('modelSelect');
-  const selected = settings?.model || 'default';
+  const selected = settings?.model || 'auto-fast';
   select.innerHTML = '';
+
+  const autoOpt = document.createElement('option');
+  autoOpt.value = 'auto-fast';
+  autoOpt.textContent = recommendedFastModel
+    ? `自动极速（${recommendedFastModel}）`
+    : '自动极速（Helium / Hydrogen）';
+  select.appendChild(autoOpt);
 
   const defaultOpt = document.createElement('option');
   defaultOpt.value = 'default';
@@ -112,11 +127,11 @@ function populateModels(models) {
   for (const m of list) {
     const opt = document.createElement('option');
     opt.value = m;
-    opt.textContent = m;
+    opt.textContent = m === recommendedFastModel ? `${m} · 推荐极速` : m;
     select.appendChild(opt);
   }
 
-  if (selected !== 'default' && !list.includes(selected)) {
+  if (selected !== 'default' && selected !== 'auto-fast' && !list.includes(selected)) {
     const customOpt = document.createElement('option');
     customOpt.value = selected;
     customOpt.textContent = selected;
@@ -152,9 +167,18 @@ async function checkHealth(refresh = false) {
 
   const h = resp.health;
   $('cacheCount').textContent = String(h.cacheSize ?? 0);
-  populateModels(h.models || []);
+  populateModels(h.models || [], h.recommendedFastModel || '');
   oneClickBtn.classList.add('hidden');
   stopServerBtn.classList.remove('hidden');
+
+  const statsBar = $('statsBar');
+  if (h.stats) {
+    const total = h.stats.totalTranslated || 0;
+    const hitRate = total > 0 ? Math.round(((h.stats.cacheHits || 0) / total) * 100) : 0;
+    const lastMs = h.stats.lastDurationMs ? `${(h.stats.lastDurationMs / 1000).toFixed(1)}s` : '-';
+    statsBar.textContent = `本次运行已译 ${total} 段 · 缓存命中 ${hitRate}% · 最近耗时 ${lastMs}`;
+    statsBar.classList.remove('hidden');
+  }
 
   if (!h.ok) {
     pill.className = 'status-pill status-err';
@@ -306,13 +330,48 @@ async function init() {
   $('selectionToggle').addEventListener('change', (e) =>
     updateSetting({ selectionTranslate: e.target.checked })
   );
+  $('tripleSpaceToggle').addEventListener('change', (e) =>
+    updateSetting({ tripleSpaceTranslate: e.target.checked })
+  );
 
   $('autoDomainToggle').addEventListener('change', async (e) => {
     if (!currentHost) return;
-    const list = new Set(settings.autoDomains || []);
-    if (e.target.checked) list.add(currentHost);
-    else list.delete(currentHost);
-    await updateSetting({ autoDomains: Array.from(list) });
+    const autoList = new Set(settings.autoDomains || []);
+    const blockList = new Set(settings.blockedDomains || []);
+    if (e.target.checked) {
+      autoList.add(currentHost);
+      blockList.delete(currentHost);
+    } else {
+      autoList.delete(currentHost);
+    }
+    await updateSetting({
+      autoDomains: Array.from(autoList),
+      blockedDomains: Array.from(blockList),
+    });
+    renderSettingsUI();
+  });
+
+  $('blockDomainToggle').addEventListener('change', async (e) => {
+    if (!currentHost) return;
+    const blockList = new Set(settings.blockedDomains || []);
+    const autoList = new Set(settings.autoDomains || []);
+    if (e.target.checked) {
+      blockList.add(currentHost);
+      autoList.delete(currentHost);
+    } else {
+      blockList.delete(currentHost);
+    }
+    await updateSetting({
+      blockedDomains: Array.from(blockList),
+      autoDomains: Array.from(autoList),
+    });
+    renderSettingsUI();
+  });
+
+  $('saveGlossaryBtn').addEventListener('click', async () => {
+    await updateSetting({ glossary: $('glossaryInput').value });
+    $('saveGlossaryBtn').textContent = '已保存';
+    setTimeout(() => ($('saveGlossaryBtn').textContent = '保存'), 1500);
   });
 
   $('saveServerBtn').addEventListener('click', async () => {

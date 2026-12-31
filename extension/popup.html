@@ -78,6 +78,7 @@
       <div class="field-row mt-10">
         <label for="modelSelect">本地 AI 模型</label>
         <select id="modelSelect" class="select">
+          <option value="auto-fast">自动极速（Helium / Hydrogen）</option>
           <option value="default">默认（跟随当前 agy）</option>
         </select>
       </div>
@@ -106,9 +107,17 @@
         <span>划词翻译气泡</span>
         <input type="checkbox" id="selectionToggle" class="switch" />
       </label>
+      <label class="toggle-row">
+        <span>输入框连按 3 次空格中译英</span>
+        <input type="checkbox" id="tripleSpaceToggle" class="switch" />
+      </label>
       <label class="toggle-row" id="autoDomainRow">
         <span id="autoDomainLabel">自动翻译当前网站</span>
         <input type="checkbox" id="autoDomainToggle" class="switch" />
+      </label>
+      <label class="toggle-row" id="blockDomainRow">
+        <span id="blockDomainLabel">屏蔽当前网站（不显示悬浮球）</span>
+        <input type="checkbox" id="blockDomainToggle" class="switch" />
       </label>
     </section>
 
@@ -128,6 +137,16 @@
           <label for="batchSizeInput">每批段落数（2-12）</label>
           <input type="number" id="batchSizeInput" class="input input-sm" min="2" max="12" value="6" />
         </div>
+
+        <div class="field-col mt-10">
+          <div class="field-row">
+            <label for="glossaryInput">自定义术语表（每行：原文=译文）</label>
+            <button id="saveGlossaryBtn" class="btn-mini btn-mini-primary">保存</button>
+          </div>
+          <textarea id="glossaryInput" class="textarea" rows="3" placeholder="Agent=智能体&#10;Prompt=提示词&#10;Docker=Docker"></textarea>
+        </div>
+
+        <div id="statsBar" class="stats-bar hidden"></div>
 
         <div class="footer-tools mt-10">
           <button id="testTranslateBtn" class="btn-outline">测试翻译</button>

@@ -39,6 +39,17 @@
   color: inherit !important;
 }
 
+.iat-trans a.iat-inline-link {
+  color: var(--iat-accent) !important;
+  text-decoration: underline !important;
+  text-underline-offset: 2px !important;
+  cursor: pointer !important;
+}
+
+.iat-trans a.iat-inline-link:hover {
+  opacity: 0.82 !important;
+}
+
 /* Themes ------------------------------------------------------------------ */
 
 /* 1. Left border accent (Classic Immersive Translate) */

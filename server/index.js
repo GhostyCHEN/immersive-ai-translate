@@ -410,13 +410,36 @@ const STYLE_INSTRUCTIONS = {
     '翻译成轻松、口语化、像中文母语者在社交平台交流一样自然的简体中文。',
 };
 
+function parseGlossaryLines(glossaryText) {
+  const entries = [];
+  for (const rawLine of String(glossaryText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const sep = line.includes('=') ? '=' : line.includes('->') ? '->' : line.includes('：') ? '：' : ':';
+    const idx = line.indexOf(sep);
+    if (idx <= 0) continue;
+    const src = line.slice(0, idx).trim();
+    const dst = line.slice(idx + sep.length).trim();
+    if (src && dst) entries.push(`${src} => ${dst}`);
+  }
+  return entries.slice(0, 60);
+}
+
 function buildPrompt(items, options) {
-  const styleDesc =
-    STYLE_INSTRUCTIONS[options.style] || STYLE_INSTRUCTIONS.natural;
   const targetLang = options.targetLang || '简体中文';
+  const isToEnglish = /^en|english/i.test(targetLang);
+  const styleDesc = isToEnglish
+    ? 'Translate into natural, idiomatic, clear English suitable for developer comments, emails, or social posts.'
+    : STYLE_INSTRUCTIONS[options.style] || STYLE_INSTRUCTIONS.natural;
   const contextLine = options.contextTitle
     ? `当前网页标题（仅供理解语境，无需翻译标题本身）：${options.contextTitle.slice(0, 120)}`
     : '';
+
+  const glossaryEntries = parseGlossaryLines(options.glossary);
+  const glossaryBlock =
+    glossaryEntries.length > 0
+      ? `用户自定义术语表（请严格遵守以下对应译法）：\n${glossaryEntries.join('\n')}`
+      : '';
 
   const payloadObj = {};
   for (const it of items) {
@@ -428,17 +451,21 @@ function buildPrompt(items, options) {
     `你是一个专业网页沉浸式翻译引擎。请将下面待翻译 JSON 对象中的每一条文本翻译为${targetLang}。`,
     styleDesc,
     contextLine,
+    glossaryBlock,
     '严格要求：',
-    '1. 只输出一个合法的 JSON 对象，保持与输入完全相同的 key（id 字符串），value 为对应的简体中文译文（字符串）。',
+    `1. 只输出一个合法的 JSON 对象，保持与输入完全相同的 key（id 字符串），value 为对应的${targetLang}译文（字符串）。`,
     '2. 不要输出任何解释、开场白、注释或 Markdown 代码块包裹，不要调用任何工具。',
-    '3. 保留文本中的占位符标记（如 [[0]]、[[1]] 等）、数字、URL 与变量名原样不变。',
-    '4. 如果某条本身已经是简体中文，原样返回该文本。',
+    '3. 保留行内代码占位符（如 [[0]]、[[1]]）、数字、URL 与变量名原样不变。',
+    '4. 如果文本中包含成对的超链接标记 [[L0]]...[[/L0]]，请翻译标记内部的文字，并完整保留 [[L0]] 与 [[/L0]] 成对包裹对应译文。',
+    isToEnglish
+      ? '5. 如果某条本身已经是自然流畅的英文，直接原样返回该文本。'
+      : '5. 如果某条本身已经是简体中文，直接原样返回该文本。',
     '',
     '<INPUT_JSON>',
     payloadJson,
     '</INPUT_JSON>',
   ]
-    .filter((line) => line !== undefined)
+    .filter((line) => line !== undefined && line !== '')
     .join('\n');
 
   return { fullPrompt };
@@ -676,16 +703,44 @@ function normalizeParsedTranslations(parsed, items) {
 }
 
 // ---------------------------------------------------------------------------
-// Core Translation Orchestrator
+// Core Translation Orchestrator & Runtime Stats
 // ---------------------------------------------------------------------------
+
+const stats = {
+  totalTranslated: 0,
+  cacheHits: 0,
+  lastDurationMs: 0,
+};
+
+function pickFastModel(models) {
+  if (!Array.isArray(models) || models.length === 0) return '';
+  for (const re of [/helium/i, /hydrogen/i, /flash/i]) {
+    const found = models.find((m) => re.test(m));
+    if (found) return found;
+  }
+  return '';
+}
+
+async function resolveEffectiveModel(requestedModel) {
+  if (!requestedModel || requestedModel === 'default') return 'default';
+  if (requestedModel === 'auto-fast') {
+    const info = await checkModelsAndAuth(false);
+    return pickFastModel(info.models) || 'default';
+  }
+  return requestedModel;
+}
 
 async function translateBatch(items, options) {
   const start = Date.now();
   const targetLang = options.targetLang || '简体中文';
   const style = options.style || 'natural';
-  const model = options.model || 'default';
+  const effectiveModel = await resolveEffectiveModel(options.model || 'default');
   const effort = options.effort || 'low';
   const contextTitle = options.contextTitle || '';
+  const glossary = String(options.glossary || '').trim();
+  const glossaryHash = glossary
+    ? crypto.createHash('sha1').update(glossary).digest('hex').slice(0, 8)
+    : '';
 
   const results = new Array(items.length);
   const missing = [];
@@ -701,9 +756,11 @@ async function translateBatch(items, options) {
       continue;
     }
 
-    const key = cache.makeKey(text, targetLang, style, model);
+    const key = cache.makeKey(text, targetLang, `${style}|${glossaryHash}`, effectiveModel);
     const cachedVal = cache.get(key);
     if (cachedVal !== undefined) {
+      stats.cacheHits += 1;
+      stats.totalTranslated += 1;
       results[i] = { id, text: cachedVal, cached: true };
       continue;
     }
@@ -741,8 +798,9 @@ async function translateBatch(items, options) {
           targetLang,
           style,
           contextTitle,
+          glossary,
         });
-        const raw = await invokeCli({ fullPrompt, model, effort });
+        const raw = await invokeCli({ fullPrompt, model: effectiveModel, effort });
         const parsed = extractJsonObject(raw);
         const map = normalizeParsedTranslations(parsed, missing);
 
@@ -766,6 +824,7 @@ async function translateBatch(items, options) {
         const translated = translatedMap.get(m.id);
         if (typeof translated === 'string' && translated.length > 0) {
           matchedCount += 1;
+          stats.totalTranslated += 1;
           cache.set(m.key, translated);
           results[m.index] = { id: m.id, text: translated, cached: false };
           resolvers.get(m.key).resolve(translated);
@@ -776,8 +835,10 @@ async function translateBatch(items, options) {
         inFlightItems.delete(m.key);
       }
 
+      const elapsed = Date.now() - start;
+      stats.lastDurationMs = elapsed;
       console.log(
-        `[translate] 请求=${items.length} 命中缓存=${items.length - missing.length} 新译=${matchedCount}/${missing.length} 耗时=${Date.now() - start}ms`
+        `[translate] 模型=${effectiveModel} 请求=${items.length} 命中缓存=${items.length - missing.length} 新译=${matchedCount}/${missing.length} 耗时=${elapsed}ms`
       );
     } catch (err) {
       for (const m of missing) {
@@ -794,6 +855,7 @@ async function translateBatch(items, options) {
 
   return {
     results,
+    modelUsed: effectiveModel,
     durationMs: Date.now() - start,
   };
 }
@@ -972,10 +1034,12 @@ async function handleRequest(req, res) {
         authenticated: authInfo.authenticated,
         authMessage: authInfo.rawMessage,
         models: authInfo.models,
+        recommendedFastModel: pickFastModel(authInfo.models),
         cacheSize: cache.size,
         activeJobs,
         queuedJobs: jobQueue.length,
         maxConcurrency: MAX_CONCURRENCY,
+        stats,
       });
     }
 
@@ -995,6 +1059,7 @@ async function handleRequest(req, res) {
         model: body.model || 'default',
         effort: body.effort || 'low',
         contextTitle: body.contextTitle || '',
+        glossary: body.glossary || '',
       });
       return sendJson(res, 200, data);
     }
@@ -1011,10 +1076,12 @@ async function handleRequest(req, res) {
         model: body.model || 'default',
         effort: body.effort || 'low',
         contextTitle: body.contextTitle || '',
+        glossary: body.glossary || '',
       });
       return sendJson(res, 200, {
         text: data.results[0]?.text || '',
         cached: Boolean(data.results[0]?.cached),
+        modelUsed: data.modelUsed,
         durationMs: data.durationMs,
       });
     }
@@ -1101,6 +1168,8 @@ if (require.main === module) {
     normalizeParsedTranslations,
     parseScutilProxy,
     parseWindowsRegistryProxy,
+    parseGlossaryLines,
+    pickFastModel,
     translateBatch,
     cache,
   };

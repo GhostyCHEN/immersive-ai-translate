@@ -15,13 +15,16 @@ const DEFAULT_SETTINGS = {
   displayMode: 'bilingual', // 'bilingual' | 'translationOnly'
   style: 'natural',         // 'natural' | 'tech' | 'academic' | 'casual'
   theme: 'border',          // 'border' | 'clean' | 'soft' | 'underline'
-  model: 'default',         // 'default' or model name returned by `agy models`
+  model: 'auto-fast',       // 'auto-fast' | 'default' | specific model name
   effort: 'low',            // 'low' | 'medium' | 'high'
   showFloatingButton: true,
   hoverTranslate: true,
   selectionTranslate: true,
+  tripleSpaceTranslate: true,
   batchSize: 6,
+  glossary: '',
   autoDomains: [],
+  blockedDomains: [],
 };
 
 async function getSettings() {
@@ -175,10 +178,12 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
-  if (command !== 'toggle-translate') return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab?.id) {
+  if (!tab?.id) return;
+  if (command === 'toggle-translate') {
     chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_TRANSLATE' }).catch(() => {});
+  } else if (command === 'toggle-display-mode') {
+    chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_DISPLAY_MODE' }).catch(() => {});
   }
 });
 
@@ -229,11 +234,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             items: msg.items,
-            targetLang: '简体中文',
+            targetLang: msg.targetLang || '简体中文',
             style: msg.style || settings.style,
             model: msg.model || settings.model,
             effort: msg.effort || settings.effort,
             contextTitle: msg.contextTitle || '',
+            glossary: settings.glossary || '',
           }),
         });
         return { ok: true, results: data.results || [], durationMs: data.durationMs || 0 };
@@ -247,11 +253,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: msg.text,
-            targetLang: '简体中文',
+            targetLang: msg.targetLang || '简体中文',
             style: msg.style || settings.style,
             model: msg.model || settings.model,
             effort: msg.effort || settings.effort,
             contextTitle: msg.contextTitle || '',
+            glossary: settings.glossary || '',
           }),
         });
         return { ok: true, text: data.text || '', cached: Boolean(data.cached), durationMs: data.durationMs || 0 };

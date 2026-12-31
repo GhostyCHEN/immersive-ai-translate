@@ -45,19 +45,28 @@
     displayMode: 'bilingual',
     style: 'natural',
     theme: 'border',
-    model: 'default',
+    model: 'auto-fast',
     effort: 'low',
     showFloatingButton: true,
     hoverTranslate: true,
     selectionTranslate: true,
+    tripleSpaceTranslate: true,
     batchSize: 6,
+    glossary: '',
     autoDomains: [],
+    blockedDomains: [],
   };
 
   let isTranslatingPage = false;
+  let hasSentFirstBatch = false;
   let blockIdSeq = 0;
   let activeBatches = 0;
   const MAX_TAB_CONCURRENT_BATCHES = 1;
+
+  function isDomainBlocked() {
+    const host = window.location.hostname;
+    return Boolean(host && Array.isArray(settings.blockedDomains) && settings.blockedDomains.includes(host));
+  }
 
   /** @type {Map<HTMLElement, {id: string, text: string, codeSnippets: string[], status: string, node: HTMLElement | null}>} */
   const trackedBlocks = new Map();
@@ -157,7 +166,18 @@
     if (IGNORED_TAGS.has(el.tagName)) return true;
     if (el.isContentEditable) return true;
     if (el.getAttribute('translate') === 'no') return true;
-    if (el.classList?.contains('notranslate')) return true;
+    if (el.getAttribute('aria-hidden') === 'true') return true;
+    if (el.getAttribute('role') === 'navigation') return true;
+    if (
+      el.classList?.contains('notranslate') ||
+      el.classList?.contains('blob-code') ||
+      el.classList?.contains('diff-table') ||
+      el.classList?.contains('highlight') ||
+      el.classList?.contains('CodeMirror') ||
+      el.classList?.contains('monaco-editor')
+    ) {
+      return true;
+    }
     if (
       el.classList?.contains('iat-trans') ||
       el.classList?.contains('iat-fab') ||
@@ -189,14 +209,16 @@
   }
 
   /**
-   * Extract readable text from an element while turning inline <code>/<kbd>
-   * into placeholders [[0]], [[1]] so the AI preserves them verbatim.
+   * Extract readable text from an element while preserving:
+   * - inline <code>/<kbd> as [[0]], [[1]]
+   * - inline <a href="...">label</a> as [[L0]]label[[/L0]] so links stay clickable
    */
   function extractBlockContent(el) {
     const codeSnippets = [];
+    const linkEntries = [];
     const parts = [];
 
-    function walk(node) {
+    function walk(node, insideLink) {
       if (node.nodeType === Node.TEXT_NODE) {
         parts.push(node.nodeValue);
         return;
@@ -231,12 +253,33 @@
         }
       }
 
+      // Preserve inline hyperlinks as [[L0]]...[[/L0]] (avoid wrapping whole-block links or nested links)
+      if (tag === 'A' && !insideLink && node !== el && node.getAttribute('href')) {
+        const href = node.href;
+        const linkText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (
+          href &&
+          /^https?:|^mailto:|^\//i.test(node.getAttribute('href')) &&
+          linkText.length >= 1 &&
+          linkText.length <= 90 &&
+          !node.querySelector('code, kbd, pre, img, svg')
+        ) {
+          const idx = linkEntries.length;
+          linkEntries.push({
+            href,
+            target: node.getAttribute('target') || '',
+          });
+          parts.push(`[[L${idx}]]${linkText}[[/L${idx}]]`);
+          return;
+        }
+      }
+
       for (const child of node.childNodes) {
-        walk(child);
+        walk(child, insideLink || tag === 'A');
       }
     }
 
-    walk(el);
+    walk(el, false);
     const normalized = parts
       .join('')
       .replace(/[ \t\r\f\v]+/g, ' ')
@@ -244,13 +287,16 @@
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 
-    return { text: normalized, codeSnippets };
+    return { text: normalized, codeSnippets, linkEntries };
   }
 
   function shouldTranslateText(text) {
     if (!text) return false;
-    // Strip code placeholders before measuring translatable content
-    const stripped = text.replace(/\[\[\d+\]\]/g, '').trim();
+    // Strip code & link placeholders before measuring translatable content
+    const stripped = text
+      .replace(/\[\[\d+\]\]/g, '')
+      .replace(/\[\[\/?L\d+\]\]/g, '')
+      .trim();
     if (stripped.length < 3) return false;
 
     // Skip URLs, emails, paths, pure numbers/symbols
@@ -356,7 +402,7 @@
     while (node) {
       if (node !== document.body && !visited.has(node) && isCandidateBlock(node)) {
         if (isElementVisible(node)) {
-          const { text, codeSnippets } = extractBlockContent(node);
+          const { text, codeSnippets, linkEntries } = extractBlockContent(node);
           if (shouldTranslateText(text) && text.length <= 3500) {
             // Skip if an ancestor was already picked
             let parentPicked = false;
@@ -370,7 +416,7 @@
             }
             if (!parentPicked) {
               visited.add(node);
-              results.push({ el: node, text, codeSnippets });
+              results.push({ el: node, text, codeSnippets, linkEntries });
             }
           }
         }
@@ -385,14 +431,13 @@
   // Rendering Translated Text into DOM
   // -------------------------------------------------------------------------
 
-  function renderTranslationContent(container, translatedText, codeSnippets) {
-    container.textContent = '';
+  function appendCodeAwareText(parent, text, codeSnippets) {
+    const cleaned = String(text || '').replace(/\[\[\/?L\d+\]\]/g, '');
     if (!codeSnippets || codeSnippets.length === 0) {
-      container.textContent = translatedText;
+      if (cleaned) parent.appendChild(document.createTextNode(cleaned));
       return;
     }
-
-    const parts = translatedText.split(/(\[\[\d+\]\])/g);
+    const parts = cleaned.split(/(\[\[\d+\]\])/g);
     for (const part of parts) {
       const m = part.match(/^\[\[(\d+)\]\]$/);
       if (m) {
@@ -401,13 +446,51 @@
           const codeEl = document.createElement('code');
           codeEl.className = 'iat-inline-code';
           codeEl.textContent = codeSnippets[idx];
-          container.appendChild(codeEl);
+          parent.appendChild(codeEl);
           continue;
         }
       }
       if (part) {
-        container.appendChild(document.createTextNode(part));
+        parent.appendChild(document.createTextNode(part));
       }
+    }
+  }
+
+  function renderTranslationContent(container, translatedText, codeSnippets, linkEntries) {
+    container.textContent = '';
+    const hasLinks = Array.isArray(linkEntries) && linkEntries.length > 0;
+    if (!hasLinks) {
+      appendCodeAwareText(container, translatedText, codeSnippets);
+      return;
+    }
+
+    const tokenRe = /\[\[L(\d+)\]\]([\s\S]*?)\[\[\/L\1\]\]/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(translatedText)) !== null) {
+      if (match.index > lastIndex) {
+        appendCodeAwareText(container, translatedText.slice(lastIndex, match.index), codeSnippets);
+      }
+      const idx = Number(match[1]);
+      const innerLabel = match[2];
+      const linkMeta = linkEntries[idx];
+      if (linkMeta && linkMeta.href) {
+        const a = document.createElement('a');
+        a.className = 'iat-inline-link';
+        a.href = linkMeta.href;
+        if (linkMeta.target) {
+          a.target = linkMeta.target;
+          if (linkMeta.target === '_blank') a.rel = 'noopener noreferrer';
+        }
+        appendCodeAwareText(a, innerLabel, codeSnippets);
+        container.appendChild(a);
+      } else {
+        appendCodeAwareText(container, innerLabel, codeSnippets);
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (lastIndex < translatedText.length) {
+      appendCodeAwareText(container, translatedText.slice(lastIndex), codeSnippets);
     }
   }
 
@@ -439,7 +522,7 @@
   function applyTranslationToBlock(el, info, translatedText) {
     const node = ensurePlaceholderNode(el, info);
     node.classList.remove('iat-loading', 'iat-error');
-    renderTranslationContent(node, translatedText, info.codeSnippets);
+    renderTranslationContent(node, translatedText, info.codeSnippets, info.linkEntries);
     el.setAttribute('data-iat-translated', '1');
     info.status = 'done';
   }
@@ -506,8 +589,12 @@
 
   function flushQueue() {
     while (activeBatches < MAX_TAB_CONCURRENT_BATCHES && pendingQueue.length > 0) {
-      const maxItems = Math.max(1, Math.min(15, Number(settings.batchSize) || 6));
-      const maxChars = 1800;
+      const configuredMax = Math.max(1, Math.min(15, Number(settings.batchSize) || 6));
+      // First-screen fast start: send a compact first batch (max 3 blocks / 900 chars)
+      // so the user sees translations almost immediately, then batch larger chunks for scrolling.
+      const isFirst = !hasSentFirstBatch;
+      const maxItems = isFirst ? Math.min(3, configuredMax) : configuredMax;
+      const maxChars = isFirst ? 900 : 2200;
 
       const batch = [];
       let charCount = 0;
@@ -530,6 +617,7 @@
       }
 
       if (batch.length === 0) break;
+      hasSentFirstBatch = true;
       processBatch(batch);
     }
     updateProgressUI();
@@ -592,7 +680,7 @@
   // -------------------------------------------------------------------------
 
   function registerBlocks(blocks) {
-    for (const { el, text, codeSnippets } of blocks) {
+    for (const { el, text, codeSnippets, linkEntries } of blocks) {
       if (trackedBlocks.has(el)) continue;
       const id = String(++blockIdSeq);
       el.dataset.iatBlockId = id;
@@ -600,6 +688,7 @@
         id,
         text,
         codeSnippets,
+        linkEntries: linkEntries || [],
         status: 'idle',
         node: null,
       });
@@ -610,6 +699,7 @@
   function startPageTranslation() {
     if (isTranslatingPage) return;
     isTranslatingPage = true;
+    hasSentFirstBatch = false;
     applyVisualAttributes();
 
     intersectionObserver = new IntersectionObserver(
@@ -629,7 +719,8 @@
         }
         if (added) scheduleFlush();
       },
-      { rootMargin: '450px 0px' }
+      // Pre-fetch ~1 screen ahead so scrolling feels instantaneous
+      { rootMargin: '900px 0px' }
     );
 
     const blocks = collectTranslatableBlocks(document.body);
@@ -764,12 +855,12 @@
       return;
     }
 
-    const { text, codeSnippets } = extractBlockContent(el);
+    const { text, codeSnippets, linkEntries } = extractBlockContent(el);
     if (!shouldTranslateText(text)) return;
 
     const id = String(++blockIdSeq);
     el.dataset.iatBlockId = id;
-    const info = { id, text, codeSnippets, status: 'loading', node: null };
+    const info = { id, text, codeSnippets, linkEntries: linkEntries || [], status: 'loading', node: null };
     trackedBlocks.set(el, info);
     ensurePlaceholderNode(el, info);
 
@@ -942,7 +1033,7 @@
     if (selPopoverEl) {
       removeSelectionUI();
     }
-    if (!settings.selectionTranslate) return;
+    if (!settings.selectionTranslate || isDomainBlocked()) return;
 
     setTimeout(() => {
       const sel = window.getSelection();
@@ -983,6 +1074,107 @@
     if (e.target.closest?.('.iat-popover, .iat-sel-trigger')) return;
     removeSelectionUI();
   });
+
+  // -------------------------------------------------------------------------
+  // Input Box Triple-Space Chinese -> English Translation
+  // -------------------------------------------------------------------------
+
+  let spaceTimestamps = [];
+  let isTranslatingInput = false;
+
+  function isEditableInputTarget(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
+    if (el.tagName === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return ['text', 'search', 'email', 'url', ''].includes(t) && !el.readOnly && !el.disabled;
+    }
+    return Boolean(el.isContentEditable);
+  }
+
+  function getEditableText(el) {
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+      return el.value || '';
+    }
+    return el.innerText || el.textContent || '';
+  }
+
+  function setEditableText(el, nextValue) {
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+      // Use native value setter so React/Vue controlled inputs receive updates
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, nextValue);
+      else el.value = nextValue;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } else if (el.isContentEditable) {
+      el.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (!document.execCommand('insertText', false, nextValue)) {
+        el.textContent = nextValue;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }
+  }
+
+  async function translateInputToEnglish(el) {
+    if (isTranslatingInput) return;
+    const raw = getEditableText(el);
+    const cleaned = raw.replace(/\s{1,4}$/, '').trim();
+    if (!cleaned || cleaned.length > 2000) return;
+    // Only trigger when input contains Chinese characters
+    if (!/[\u4e00-\u9fff]/.test(cleaned)) return;
+
+    isTranslatingInput = true;
+    showToast('正在将输入框中文翻译为英文…');
+    try {
+      const resp = await sendMessage({
+        type: 'TRANSLATE_SINGLE',
+        text: cleaned,
+        targetLang: 'English',
+        contextTitle: document.title || '',
+      });
+      if (!resp.ok) {
+        maybeShowErrorToast(resp.error || '输入框翻译失败', resp.code);
+        return;
+      }
+      if (resp.text && el.isConnected) {
+        setEditableText(el, resp.text);
+        showToast('已替换为英文译文');
+      }
+    } finally {
+      isTranslatingInput = false;
+    }
+  }
+
+  document.addEventListener(
+    'keyup',
+    (e) => {
+      if (!settings.tripleSpaceTranslate || isDomainBlocked()) return;
+      if (e.key !== ' ' || e.ctrlKey || e.metaKey || e.altKey) {
+        spaceTimestamps = [];
+        return;
+      }
+      const target = e.target;
+      if (!isEditableInputTarget(target)) {
+        spaceTimestamps = [];
+        return;
+      }
+      const now = Date.now();
+      spaceTimestamps.push(now);
+      spaceTimestamps = spaceTimestamps.filter((t) => now - t <= 800);
+      if (spaceTimestamps.length >= 3) {
+        spaceTimestamps = [];
+        translateInputToEnglish(target);
+      }
+    },
+    true
+  );
 
   // -------------------------------------------------------------------------
   // Floating Action Button (FAB)
@@ -1086,7 +1278,7 @@
 
   function syncFloatingButtonVisibility() {
     if (!fabRoot) return;
-    fabRoot.classList.toggle('iat-hidden', !settings.showFloatingButton);
+    fabRoot.classList.toggle('iat-hidden', !settings.showFloatingButton || isDomainBlocked());
   }
 
   function applyVisualAttributes() {
@@ -1116,6 +1308,19 @@
         stopPageTranslation();
         sendResponse({ ok: true, isTranslating: isTranslatingPage });
         break;
+
+      case 'TOGGLE_DISPLAY_MODE': {
+        const nextMode = settings.displayMode === 'bilingual' ? 'translationOnly' : 'bilingual';
+        sendMessage({ type: 'SAVE_SETTINGS', settings: { displayMode: nextMode } }).then((resp) => {
+          if (resp?.ok) {
+            settings = resp.settings;
+            applyVisualAttributes();
+            showToast(nextMode === 'bilingual' ? '已切换：双语对照模式' : '已切换：仅看译文模式');
+          }
+        });
+        sendResponse({ ok: true, displayMode: nextMode });
+        break;
+      }
 
       case 'RETRANSLATE':
         retranslatePage();
@@ -1168,9 +1373,9 @@
     applyVisualAttributes();
     createFloatingButton();
 
-    // Auto-translate if current domain is in user's autoDomains list
+    // Auto-translate if current domain is in user's autoDomains list and not blocked
     const host = window.location.hostname;
-    if (host && Array.isArray(settings.autoDomains) && settings.autoDomains.includes(host)) {
+    if (host && !isDomainBlocked() && Array.isArray(settings.autoDomains) && settings.autoDomains.includes(host)) {
       setTimeout(() => startPageTranslation(), 400);
     }
   }
