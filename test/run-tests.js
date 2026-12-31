@@ -176,6 +176,7 @@ async function testNativeHostPing() {
       assert.ok(m.permissions.includes('offscreen'));
       assert.ok(fs.existsSync(path.join(extDir, 'offscreen.html')));
       assert.ok(fs.existsSync(path.join(extDir, 'offscreen.js')));
+      assert.ok(fs.existsSync(path.join(extDir, 'pcm-worklet.js')));
       assert.ok(m.commands['toggle-translate']);
       assert.ok(m.commands['toggle-display-mode']);
       for (const f of [

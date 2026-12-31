@@ -121,11 +121,17 @@ async function startCapture(config) {
   });
 
   const audioCtx = new AudioContext();
+  await audioCtx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
+
   const source = audioCtx.createMediaStreamSource(stream);
   // Keep original audio audible to the user!
   source.connect(audioCtx.destination);
 
-  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  const processor = new AudioWorkletNode(audioCtx, 'pcm-capture-processor', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    channelCount: 1,
+  });
   const silentGain = audioCtx.createGain();
   silentGain.gain.value = 0;
   source.connect(processor);
@@ -270,11 +276,9 @@ async function startCapture(config) {
     }
   }
 
-  processor.onaudioprocess = (event) => {
+  processor.port.onmessage = (event) => {
     if (session.stopped) return;
-    const input = event.inputBuffer.getChannelData(0);
-    const copy = new Float32Array(input.length);
-    copy.set(input);
+    const copy = event.data instanceof Float32Array ? event.data : new Float32Array(event.data);
 
     let sumSq = 0;
     for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i];
