@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
   selectionTranslate: true,
   studyMode: true,
   tripleSpaceTranslate: true,
+  youtubeCaptions: true,
   batchSize: 6,
   glossary: '',
   autoDomains: [],
@@ -460,6 +461,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'DELETE_WORD': {
         const wordbook = await deleteWordbookEntry(msg.word || '');
         return { ok: true, wordbook };
+      }
+
+      case 'IMPORT_BACKUP': {
+        const payload = msg.backup || {};
+        let nextSettings = await getSettings();
+        if (payload.settings && typeof payload.settings === 'object') {
+          nextSettings = await saveSettings(payload.settings);
+        }
+        let nextWordbook = await getWordbook();
+        if (Array.isArray(payload.wordbook)) {
+          const map = new Map();
+          for (const it of nextWordbook) {
+            const k = String(it?.word || '').trim().toLowerCase();
+            if (k) map.set(k, it);
+          }
+          for (const it of payload.wordbook) {
+            const k = String(it?.word || '').trim().toLowerCase();
+            if (k && !map.has(k)) map.set(k, it);
+          }
+          nextWordbook = Array.from(map.values()).slice(0, 1000);
+          await chrome.storage.local.set({ wordbook: nextWordbook });
+          broadcastWordbook(nextWordbook);
+        }
+        return { ok: true, settings: nextSettings, wordbook: nextWordbook };
       }
 
       case 'CLEAR_WORDBOOK': {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "沉浸 AI 翻译 · Antigravity",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "免 API Key 网页双语沉浸式中文翻译插件，通过本地服务直连本机 Antigravity (Gemini) 客户端。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAiBw2iFR4+8LnfZ+9FfVEqluHsRSkHBgxIOjsXac/NqSP9bHIPCf2fq/gstpoM+PZcBI//moBcEctLZ4vhh1/Y6Ddt7x+n9B/ouEqGdWn2NkNQAPLm9lS7BkD67Id7ZcuYzd6QrTd9xTXl2f0Wig8oyFLHjz2ZF02oeyNm66PhlUPgLVHEnV879Uw0f5wltJcAsQxV+ZMVqoA9hOoV1w7qJibGErngsPXpolEGrUgNpf/h1Bkt96FX37E3+74XqatBWkzSHiRtu/w8yV1tZq+iMUliqZbUPq4yu/cCySR4x1XDV4dUlzTooBp/rr+Oc7FH1MQe4VsjI5Yr3u/wfotXQIDAQAB",
   "icons": {

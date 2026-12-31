@@ -63,6 +63,7 @@
     selectionTranslate: true,
     studyMode: true,
     tripleSpaceTranslate: true,
+    youtubeCaptions: true,
     batchSize: 6,
     glossary: '',
     autoDomains: [],
@@ -197,7 +198,8 @@
       el.classList?.contains('iat-sel-trigger') ||
       el.classList?.contains('iat-toast') ||
       el.classList?.contains('iat-drawer') ||
-      el.classList?.contains('iat-drawer-tab')
+      el.classList?.contains('iat-drawer-tab') ||
+      el.classList?.contains('iat-yt-caption')
     ) {
       return true;
     }
@@ -2565,6 +2567,111 @@
   );
 
   // -------------------------------------------------------------------------
+  // YouTube Real-Time Bilingual Captions Overlay (v1.9.0)
+  // -------------------------------------------------------------------------
+
+  const ytCaptionCache = new Map();
+  let ytCaptionObserver = null;
+  let ytCaptionDebounce = null;
+  let ytLastSourceText = '';
+  let ytOverlayEl = null;
+
+  function removeYouTubeOverlay() {
+    if (ytOverlayEl) {
+      ytOverlayEl.remove();
+      ytOverlayEl = null;
+    }
+  }
+
+  function ensureYouTubeOverlay() {
+    const player = document.querySelector('#movie_player, .html5-video-player');
+    if (!player) return null;
+    if (ytOverlayEl && ytOverlayEl.isConnected) return ytOverlayEl;
+    const div = document.createElement('div');
+    div.className = 'iat-yt-caption iat-hidden';
+    div.setAttribute('translate', 'no');
+    player.appendChild(div);
+    ytOverlayEl = div;
+    return div;
+  }
+
+  async function syncYouTubeCaption() {
+    if (settings.youtubeCaptions === false || isDomainBlocked()) {
+      removeYouTubeOverlay();
+      return;
+    }
+    const segs = document.querySelectorAll('.ytp-caption-window-container .ytp-caption-segment');
+    const raw = Array.from(segs)
+      .map((s) => (s.textContent || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!raw) {
+      if (ytOverlayEl) ytOverlayEl.classList.add('iat-hidden');
+      ytLastSourceText = '';
+      return;
+    }
+
+    if (raw === ytLastSourceText) return;
+    if (!isEnglishSelection(raw) && !shouldTranslateText(raw)) return;
+    ytLastSourceText = raw;
+
+    const overlay = ensureYouTubeOverlay();
+    if (!overlay) return;
+
+    if (ytCaptionCache.has(raw)) {
+      overlay.textContent = ytCaptionCache.get(raw);
+      overlay.classList.remove('iat-hidden');
+      return;
+    }
+
+    const reqText = raw;
+    const resp = await sendMessage({
+      type: 'TRANSLATE_SINGLE',
+      text: reqText,
+      style: 'casual',
+      contextTitle: document.title || '',
+    });
+
+    if (resp?.ok && resp.text) {
+      ytCaptionCache.set(reqText, resp.text);
+      if (ytCaptionCache.size > 400) {
+        const firstKey = ytCaptionCache.keys().next().value;
+        ytCaptionCache.delete(firstKey);
+      }
+      if (ytLastSourceText === reqText && overlay.isConnected) {
+        overlay.textContent = resp.text;
+        overlay.classList.remove('iat-hidden');
+      }
+    }
+  }
+
+  function setupYouTubeCaptions() {
+    if (!/(^|\.)youtube\.com$/i.test(window.location.hostname)) return;
+    if (ytCaptionObserver) return;
+
+    ytCaptionObserver = new MutationObserver(() => {
+      if (settings.youtubeCaptions === false || isDomainBlocked()) {
+        removeYouTubeOverlay();
+        return;
+      }
+      if (ytCaptionDebounce) clearTimeout(ytCaptionDebounce);
+      ytCaptionDebounce = setTimeout(() => {
+        ytCaptionDebounce = null;
+        syncYouTubeCaption();
+      }, 280);
+    });
+
+    ytCaptionObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Floating Action Button (FAB)
   // -------------------------------------------------------------------------
 
@@ -2781,6 +2888,7 @@
     createFloatingButton();
     createVocabDrawer();
     scheduleVocabHighlight();
+    setupYouTubeCaptions();
 
     // Auto-translate if current domain is in user's autoDomains list and not blocked
     const host = window.location.hostname;

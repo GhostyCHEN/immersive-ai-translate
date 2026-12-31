@@ -1189,6 +1189,33 @@ mark.iat-vocab-hl.iat-vocab-spotlight {
   color: #ef4444 !important;
 }
 
+/* YouTube Bilingual Captions Overlay (v1.9.0) ----------------------------- */
+
+.iat-yt-caption {
+  position: absolute !important;
+  left: 50% !important;
+  bottom: 58px !important;
+  transform: translateX(-50%) !important;
+  z-index: 60 !important;
+  max-width: 82% !important;
+  padding: 5px 12px !important;
+  border-radius: 6px !important;
+  background: rgba(8, 8, 12, 0.78) !important;
+  color: #fef08a !important;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif !important;
+  font-size: clamp(14px, 1.8vw, 22px) !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  text-align: center !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9) !important;
+  pointer-events: none !important;
+  white-space: pre-wrap !important;
+}
+
+.iat-yt-caption.iat-hidden {
+  display: none !important;
+}
+
 @keyframes iat-card-flash {
   0% { border-color: #3b82f6 !important; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28); }
   100% { border-color: rgba(148, 163, 184, 0.24) !important; box-shadow: none; }

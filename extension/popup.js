@@ -88,6 +88,7 @@ function renderSettingsUI() {
   $('selectionToggle').checked = Boolean(settings.selectionTranslate);
   $('studyModeToggle').checked = settings.studyMode !== false;
   $('tripleSpaceToggle').checked = settings.tripleSpaceTranslate !== false;
+  $('youtubeCaptionsToggle').checked = settings.youtubeCaptions !== false;
   $('serverUrlInput').value = settings.serverUrl || 'http://127.0.0.1:17865';
   $('batchSizeInput').value = settings.batchSize || 6;
   $('glossaryInput').value = settings.glossary || '';
@@ -442,6 +443,56 @@ async function init() {
   $('tripleSpaceToggle').addEventListener('change', (e) =>
     updateSetting({ tripleSpaceTranslate: e.target.checked })
   );
+  $('youtubeCaptionsToggle').addEventListener('change', (e) =>
+    updateSetting({ youtubeCaptions: e.target.checked })
+  );
+
+  $('exportBackupBtn').addEventListener('click', () => {
+    const backup = {
+      app: 'immersive-ai-translate',
+      version: '1.9.0',
+      exportedAt: new Date().toISOString(),
+      settings,
+      wordbook: currentWordbook,
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `immersive-ai-translate-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const out = $('testOutput');
+    out.classList.remove('hidden');
+    out.textContent = `✓ 已导出配置与 ${currentWordbook.length} 条生词备份。`;
+  });
+
+  $('importBackupBtn').addEventListener('click', () => {
+    $('importBackupFile').click();
+  });
+
+  $('importBackupFile').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const out = $('testOutput');
+    out.classList.remove('hidden');
+    try {
+      const parsed = JSON.parse(await file.text());
+      const resp = await bgMessage({ type: 'IMPORT_BACKUP', backup: parsed });
+      if (resp?.ok) {
+        settings = resp.settings;
+        renderSettingsUI();
+        renderWordbook(resp.wordbook || []);
+        out.textContent = `✓ 已恢复配置并合并生词本（当前共 ${(resp.wordbook || []).length} 词）。`;
+      } else {
+        out.textContent = `✕ 恢复失败：${resp?.error || '未知错误'}`;
+      }
+    } catch {
+      out.textContent = '✕ 备份文件格式无效，请选择正确的 JSON 备份文件。';
+    } finally {
+      e.target.value = '';
+    }
+  });
 
   $('exportAnkiBtn').addEventListener('click', () => {
     if (currentWordbook.length === 0) return;

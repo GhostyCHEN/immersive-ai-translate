@@ -120,6 +120,10 @@
         <span>输入框连按 3 次空格中译英</span>
         <input type="checkbox" id="tripleSpaceToggle" class="switch" />
       </label>
+      <label class="toggle-row">
+        <span>YouTube 视频双语字幕（需开 CC）</span>
+        <input type="checkbox" id="youtubeCaptionsToggle" class="switch" />
+      </label>
       <label class="toggle-row" id="autoDomainRow">
         <span id="autoDomainLabel">自动翻译当前网站</span>
         <input type="checkbox" id="autoDomainToggle" class="switch" />
@@ -173,6 +177,12 @@
           <button id="testTranslateBtn" class="btn-outline">测试翻译</button>
           <button id="clearCacheBtn" class="btn-outline">清空缓存 (<span id="cacheCount">0</span>)</button>
           <button id="stopServerBtn" class="btn-outline btn-outline-danger hidden">停止服务</button>
+        </div>
+
+        <div class="footer-tools mt-10">
+          <button id="exportBackupBtn" class="btn-outline">备份配置与生词</button>
+          <button id="importBackupBtn" class="btn-outline">恢复 JSON 备份</button>
+          <input type="file" id="importBackupFile" accept="application/json" class="hidden" />
         </div>
         <p id="testOutput" class="test-output hidden"></p>
       </div>
