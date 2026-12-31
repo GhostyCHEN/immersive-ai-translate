@@ -25,8 +25,8 @@
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED',
     'SVG', 'MATH', 'CANVAS', 'VIDEO', 'AUDIO', 'IMG', 'PICTURE', 'SOURCE',
     'CODE', 'PRE', 'KBD', 'SAMP', 'VAR',
-    'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON', 'LABEL',
-    'NAV', 'FOOTER', 'ASIDE', 'FORM',
+    'INPUT', 'TEXTAREA', 'SELECT', 'OPTION',
+    'NAV', 'FOOTER', 'ASIDE',
   ]);
 
   const INLINE_CODE_TAGS = new Set(['CODE', 'KBD', 'SAMP', 'VAR']);
@@ -48,6 +48,7 @@
     'dl', 'dt', 'dd', 'figure', 'figcaption',
     'details', 'summary', 'main', 'header', 'footer',
     'nav', 'aside', 'article', 'section', 'form', 'hr',
+    'button', 'label', '[role="button"]', '[role="option"]', '[role="radio"]', '[role="checkbox"]',
   ].join(',');
 
   let settings = {
@@ -393,12 +394,29 @@
       if ((desc.textContent || '').trim().length >= 3) return true;
     }
 
-    // 2. Check direct/nested layout container divs (React/Tailwind apps using nested <div>s)
+    // 2. Check direct layout container children (React/Tailwind apps using nested <div>s or option buttons)
     for (const child of el.children) {
       if (isIgnoredElement(child)) continue;
-      if (child.tagName === 'DIV' || child.tagName === 'SECTION' || child.tagName === 'ARTICLE' || child.tagName === 'MAIN' || child.tagName === 'HEADER') {
+      if (
+        child.tagName === 'DIV' ||
+        child.tagName === 'SECTION' ||
+        child.tagName === 'ARTICLE' ||
+        child.tagName === 'MAIN' ||
+        child.tagName === 'HEADER' ||
+        child.tagName === 'BUTTON' ||
+        child.tagName === 'LABEL'
+      ) {
         const display = window.getComputedStyle(child).display;
-        if (display === 'block' || display === 'flex' || display === 'grid' || display === 'list-item' || display === 'table') {
+        if (
+          display === 'block' ||
+          display === 'flex' ||
+          display === 'inline-flex' ||
+          display === 'grid' ||
+          display === 'list-item' ||
+          display === 'table' ||
+          child.tagName === 'BUTTON' ||
+          child.tagName === 'LABEL'
+        ) {
           if ((child.textContent || '').trim().length >= 3) return true;
         }
       }
@@ -429,13 +447,24 @@
       return true;
     }
 
+    // Support survey/quiz option cards implemented as <button> or <label> (multi-word meaningful text only)
+    if (tag === 'BUTTON' || tag === 'LABEL') {
+      if (el.closest('header, nav')) return false;
+      if (hasBlockChildWithText(el)) return false;
+      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (txt.length >= 6 && (/\s/.test(txt) || /[\u3040-\u30ff\uac00-\ud7af]/.test(txt))) {
+        return true;
+      }
+      return false;
+    }
+
     if (LEAF_CONTAINER_TAGS.has(tag)) {
       if (tag === 'SPAN') {
         // Only treat block-level spans as standalone blocks
         const display = window.getComputedStyle(el).display;
         if (display === 'inline') return false;
       }
-      // Never pick any container that wraps semantic blocks or layout child divs
+      // Never pick any container that wraps semantic blocks, buttons, labels, or layout child divs
       if (hasBlockChildWithText(el)) return false;
       // Require either direct text or compact inline-only children
       if (!hasDirectTextContent(el) && el.children.length > 6) return false;
