@@ -117,15 +117,41 @@
   function sendMessage(payload) {
     return new Promise((resolve) => {
       try {
+        if (!chrome?.runtime?.id) {
+          resolve({
+            ok: false,
+            error: '插件刚更新，请刷新当前网页（⌘+R / F5）后再试。',
+            code: 'CONTEXT_INVALIDATED',
+          });
+          return;
+        }
         chrome.runtime.sendMessage(payload, (resp) => {
           if (chrome.runtime.lastError) {
-            resolve({ ok: false, error: chrome.runtime.lastError.message, code: 'RUNTIME_ERROR' });
+            const msg = chrome.runtime.lastError.message || '';
+            if (/Extension context invalidated/i.test(msg)) {
+              resolve({
+                ok: false,
+                error: '插件刚更新，请刷新当前网页（⌘+R / F5）后再试。',
+                code: 'CONTEXT_INVALIDATED',
+              });
+              return;
+            }
+            resolve({ ok: false, error: msg, code: 'RUNTIME_ERROR' });
             return;
           }
           resolve(resp || { ok: false, error: '空响应' });
         });
       } catch (err) {
-        resolve({ ok: false, error: err.message || '扩展通信失败', code: 'RUNTIME_ERROR' });
+        const msg = err?.message || '扩展通信失败';
+        if (/Extension context invalidated/i.test(msg)) {
+          resolve({
+            ok: false,
+            error: '插件刚更新，请刷新当前网页（⌘+R / F5）后再试。',
+            code: 'CONTEXT_INVALIDATED',
+          });
+          return;
+        }
+        resolve({ ok: false, error: msg, code: 'RUNTIME_ERROR' });
       }
     });
   }
@@ -159,6 +185,10 @@
     if (now - lastErrorToastAt < 4000) return;
     lastErrorToastAt = now;
 
+    if (code === 'CONTEXT_INVALIDATED') {
+      showToast('插件刚完成更新，请按 ⌘+R / F5 刷新当前网页即可恢复翻译。', true);
+      return;
+    }
     if (code === 'SERVER_UNREACHABLE') {
       const isWin = /Win/i.test(navigator.platform || navigator.userAgent);
       showToast(
