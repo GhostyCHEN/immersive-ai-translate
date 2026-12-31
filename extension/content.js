@@ -59,6 +59,7 @@
     showFloatingButton: true,
     hoverTranslate: true,
     selectionTranslate: true,
+    studyMode: true,
     tripleSpaceTranslate: true,
     batchSize: 6,
     glossary: '',
@@ -948,8 +949,10 @@
   );
 
   // -------------------------------------------------------------------------
-  // Selection Translation Popover
+  // Selection Translation & English Learning Card Popover
   // -------------------------------------------------------------------------
+
+  let currentSelectionContext = '';
 
   function removeSelectionUI() {
     if (selTriggerEl) {
@@ -962,18 +965,354 @@
     }
   }
 
-  async function openSelectionPopover(text, x, y) {
+  function speakEnglish(text, accent = 'en-US') {
+    if (!text || !window.speechSynthesis) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(String(text));
+      utter.lang = accent;
+      utter.rate = 0.94;
+      const voices = window.speechSynthesis.getVoices();
+      const preferred = voices.find((v) => v.lang === accent) || voices.find((v) => v.lang?.startsWith('en'));
+      if (preferred) utter.voice = preferred;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Best-effort speech synthesis
+    }
+  }
+
+  function isEnglishSelection(text) {
+    const cleaned = String(text || '').trim();
+    if (!cleaned) return false;
+    const enChars = (cleaned.match(/[A-Za-z]/g) || []).length;
+    const cjkChars = (cleaned.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+    return enChars >= 2 && enChars >= cjkChars * 2;
+  }
+
+  function shouldOfferSelectionLookup(text) {
+    const cleaned = String(text || '').trim();
+    if (cleaned.length < 2 || cleaned.length > 2500) return false;
+    if (/^(https?:\/\/|www\.|mailto:)/i.test(cleaned)) return false;
+    if (/^[\d\s.,:%+\-–—/()[\]{}#$€£¥@!?'"`~^*=_|\\]+$/.test(cleaned)) return false;
+    if (isEnglishSelection(cleaned)) return true;
+    return shouldTranslateText(cleaned);
+  }
+
+  function extractSelectionContext(sel) {
+    try {
+      if (!sel || sel.rangeCount === 0) return '';
+      let node = sel.anchorNode;
+      if (!node) return '';
+      if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+      let cur = node;
+      let depth = 0;
+      while (cur && cur !== document.body && depth < 5) {
+        if (BLOCK_CANDIDATE_TAGS.has(cur.tagName) || cur.tagName === 'DIV') {
+          const clone = cur.cloneNode(true);
+          clone.querySelectorAll?.('.iat-trans').forEach((n) => n.remove());
+          const full = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+          if (full.length >= 12) {
+            return full.slice(0, 320);
+          }
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    } catch {
+      // Ignore context extraction errors
+    }
+    return '';
+  }
+
+  function positionPopover(pop, x, y) {
+    const popRect = pop.getBoundingClientRect();
+    const left = Math.min(Math.max(12, x), window.innerWidth - popRect.width - 12);
+    const top =
+      y + popRect.height + 16 > window.innerHeight
+        ? Math.max(12, y - popRect.height - 16)
+        : Math.max(12, y + 12);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
+  function renderStudyCard(body, card, contextSentence, actions, copyBtn) {
+    body.textContent = '';
+
+    // Save-to-wordbook button
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'iat-popover-btn iat-save-btn';
+    saveBtn.textContent = '☆ 收藏';
+    actions.insertBefore(saveBtn, copyBtn);
+
+    const markSaved = async (wordEntry) => {
+      const res = await sendMessage({ type: 'SAVE_WORD', entry: wordEntry });
+      if (res?.ok) {
+        saveBtn.textContent = '★ 已收藏';
+        saveBtn.classList.add('iat-saved');
+        showToast(`已将「${wordEntry.word}」加入生词本`);
+      }
+    };
+
+    if (card.mode === 'word') {
+      const head = document.createElement('div');
+      head.className = 'iat-study-head';
+
+      const wordTitle = document.createElement('div');
+      wordTitle.className = 'iat-study-word';
+      wordTitle.textContent = card.word;
+      head.appendChild(wordTitle);
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'iat-study-meta';
+
+      if (card.pos) {
+        const posBadge = document.createElement('span');
+        posBadge.className = 'iat-study-pos';
+        posBadge.textContent = card.pos;
+        metaRow.appendChild(posBadge);
+      }
+
+      if (card.phonetic) {
+        const ph = document.createElement('span');
+        ph.className = 'iat-study-phonetic';
+        ph.textContent = card.phonetic;
+        metaRow.appendChild(ph);
+      }
+
+      const usBtn = document.createElement('button');
+      usBtn.className = 'iat-tts-btn';
+      usBtn.textContent = '🔊 美';
+      usBtn.title = '美式发音';
+      usBtn.onclick = () => speakEnglish(card.word, 'en-US');
+
+      const ukBtn = document.createElement('button');
+      ukBtn.className = 'iat-tts-btn';
+      ukBtn.textContent = '🔊 英';
+      ukBtn.title = '英式发音';
+      ukBtn.onclick = () => speakEnglish(card.word, 'en-GB');
+
+      metaRow.appendChild(usBtn);
+      metaRow.appendChild(ukBtn);
+      head.appendChild(metaRow);
+      body.appendChild(head);
+
+      if (card.contextMeaning) {
+        const ctxBox = document.createElement('div');
+        ctxBox.className = 'iat-study-context-box';
+        ctxBox.innerHTML = '<span class="iat-study-tag">语境释义</span>';
+        const txt = document.createElement('span');
+        txt.textContent = card.contextMeaning;
+        ctxBox.appendChild(txt);
+        body.appendChild(ctxBox);
+      }
+
+      if (card.commonMeanings?.length) {
+        const list = document.createElement('ul');
+        list.className = 'iat-study-list';
+        for (const m of card.commonMeanings) {
+          const li = document.createElement('li');
+          li.textContent = m;
+          list.appendChild(li);
+        }
+        body.appendChild(list);
+      }
+
+      if (card.memoryTip) {
+        const tip = document.createElement('div');
+        tip.className = 'iat-study-tip';
+        tip.textContent = `💡 助记：${card.memoryTip}`;
+        body.appendChild(tip);
+      }
+
+      if (card.collocations?.length) {
+        const colWrap = document.createElement('div');
+        colWrap.className = 'iat-study-chips';
+        for (const c of card.collocations) {
+          const chip = document.createElement('span');
+          chip.className = 'iat-study-chip';
+          chip.textContent = c;
+          colWrap.appendChild(chip);
+        }
+        body.appendChild(colWrap);
+      }
+
+      if (card.examples?.length) {
+        const exWrap = document.createElement('div');
+        exWrap.className = 'iat-study-examples';
+        for (const ex of card.examples) {
+          const item = document.createElement('div');
+          item.className = 'iat-study-example';
+          const enLine = document.createElement('div');
+          enLine.className = 'iat-study-ex-en';
+          enLine.textContent = ex.en;
+          enLine.title = '点击朗读例句';
+          enLine.onclick = () => speakEnglish(ex.en, 'en-US');
+          const zhLine = document.createElement('div');
+          zhLine.className = 'iat-study-ex-zh';
+          zhLine.textContent = ex.zh;
+          item.appendChild(enLine);
+          item.appendChild(zhLine);
+          exWrap.appendChild(item);
+        }
+        body.appendChild(exWrap);
+      }
+
+      const firstEx = card.examples?.[0] || {};
+      saveBtn.onclick = () =>
+        markSaved({
+          word: card.word,
+          phonetic: card.phonetic,
+          pos: card.pos,
+          meaning: card.contextMeaning || card.commonMeanings?.[0] || '',
+          memoryTip: card.memoryTip || '',
+          exampleEn: firstEx.en || '',
+          exampleZh: firstEx.zh || '',
+          contextSentence,
+          sourceTitle: document.title || '',
+          sourceUrl: window.location.href,
+        });
+
+      copyBtn.style.display = 'inline-block';
+      copyBtn.onclick = async () => {
+        const summary = [
+          `${card.word} ${card.phonetic} (${card.pos})`,
+          card.contextMeaning,
+          card.memoryTip ? `助记：${card.memoryTip}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        try {
+          await navigator.clipboard.writeText(summary);
+          copyBtn.textContent = '已复制';
+          setTimeout(() => (copyBtn.textContent = '复制'), 1500);
+        } catch {
+          copyBtn.textContent = '复制失败';
+        }
+      };
+      return;
+    }
+
+    // Sentence study mode
+    const transBox = document.createElement('div');
+    transBox.className = 'iat-study-sentence-zh';
+    transBox.textContent = card.translation;
+    body.appendChild(transBox);
+
+    const ttsRow = document.createElement('div');
+    ttsRow.className = 'iat-study-meta';
+    const speakSentBtn = document.createElement('button');
+    speakSentBtn.className = 'iat-tts-btn';
+    speakSentBtn.textContent = '🔊 朗读原句';
+    speakSentBtn.onclick = () => speakEnglish(card.word, 'en-US');
+    ttsRow.appendChild(speakSentBtn);
+    body.appendChild(ttsRow);
+
+    if (card.keyVocab?.length) {
+      const secTitle = document.createElement('div');
+      secTitle.className = 'iat-study-section-title';
+      secTitle.textContent = '核心生词与表达（点击 ☆ 收藏）';
+      body.appendChild(secTitle);
+
+      const vocabList = document.createElement('div');
+      vocabList.className = 'iat-study-vocab-list';
+      for (const v of card.keyVocab) {
+        const row = document.createElement('div');
+        row.className = 'iat-study-vocab-row';
+
+        const left = document.createElement('div');
+        left.className = 'iat-study-vocab-info';
+        const wSpan = document.createElement('strong');
+        wSpan.textContent = v.word;
+        wSpan.className = 'iat-study-vocab-word';
+        wSpan.title = '点击发音';
+        wSpan.onclick = () => speakEnglish(v.word, 'en-US');
+        left.appendChild(wSpan);
+        if (v.phonetic) {
+          const pSpan = document.createElement('span');
+          pSpan.className = 'iat-study-phonetic';
+          pSpan.textContent = ` ${v.phonetic}`;
+          left.appendChild(pSpan);
+        }
+        const mSpan = document.createElement('div');
+        mSpan.className = 'iat-study-vocab-meaning';
+        mSpan.textContent = v.meaning;
+        left.appendChild(mSpan);
+
+        const miniSave = document.createElement('button');
+        miniSave.className = 'iat-tts-btn';
+        miniSave.textContent = '☆';
+        miniSave.title = `收藏「${v.word}」到生词本`;
+        miniSave.onclick = async () => {
+          const res = await sendMessage({
+            type: 'SAVE_WORD',
+            entry: {
+              word: v.word,
+              phonetic: v.phonetic || '',
+              pos: '',
+              meaning: v.meaning || '',
+              contextSentence: card.word,
+              sourceTitle: document.title || '',
+              sourceUrl: window.location.href,
+            },
+          });
+          if (res?.ok) {
+            miniSave.textContent = '★';
+            showToast(`已收藏「${v.word}」`);
+          }
+        };
+
+        row.appendChild(left);
+        row.appendChild(miniSave);
+        vocabList.appendChild(row);
+      }
+      body.appendChild(vocabList);
+    }
+
+    if (card.grammarTip) {
+      const tip = document.createElement('div');
+      tip.className = 'iat-study-tip';
+      tip.textContent = `📝 句式亮点：${card.grammarTip}`;
+      body.appendChild(tip);
+    }
+
+    saveBtn.onclick = () =>
+      markSaved({
+        word: card.word.slice(0, 120),
+        phonetic: '',
+        pos: 'sentence',
+        meaning: card.translation,
+        memoryTip: card.grammarTip || '',
+        contextSentence,
+        sourceTitle: document.title || '',
+        sourceUrl: window.location.href,
+      });
+
+    copyBtn.style.display = 'inline-block';
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(card.translation);
+        copyBtn.textContent = '已复制';
+        setTimeout(() => (copyBtn.textContent = '复制'), 1500);
+      } catch {
+        copyBtn.textContent = '复制失败';
+      }
+    };
+  }
+
+  async function openSelectionPopover(text, x, y, contextSentence = '') {
     removeSelectionUI();
     const cleaned = String(text || '').trim();
     if (!cleaned) return;
 
+    const useStudyCard = Boolean(settings.studyMode !== false && isEnglishSelection(cleaned));
+
     const pop = document.createElement('div');
-    pop.className = 'iat-popover';
+    pop.className = `iat-popover${useStudyCard ? ' iat-popover-study' : ''}`;
     pop.setAttribute('translate', 'no');
 
     const header = document.createElement('div');
     header.className = 'iat-popover-header';
-    header.innerHTML = '<span>沉浸 AI 翻译</span>';
+    header.innerHTML = useStudyCard ? '<span>英语精学词典</span>' : '<span>沉浸 AI 翻译</span>';
 
     const actions = document.createElement('div');
     actions.className = 'iat-popover-actions';
@@ -1000,7 +1339,9 @@
     origDiv.textContent = cleaned.length > 260 ? `${cleaned.slice(0, 260)}…` : cleaned;
 
     const resultDiv = document.createElement('div');
-    resultDiv.innerHTML = '<span class="iat-spinner"></span> 正在调用本地 AI 翻译…';
+    resultDiv.innerHTML = useStudyCard
+      ? '<span class="iat-spinner"></span> 正在生成音标、语境释义与例句…'
+      : '<span class="iat-spinner"></span> 正在调用本地 AI 翻译…';
 
     body.appendChild(origDiv);
     body.appendChild(resultDiv);
@@ -1008,15 +1349,27 @@
     pop.appendChild(body);
     document.body.appendChild(pop);
     selPopoverEl = pop;
+    positionPopover(pop, x, y);
 
-    // Position safely inside viewport
-    const popRect = pop.getBoundingClientRect();
-    const left = Math.min(Math.max(12, x), window.innerWidth - popRect.width - 12);
-    const top = y + popRect.height + 16 > window.innerHeight
-      ? Math.max(12, y - popRect.height - 16)
-      : Math.max(12, y + 12);
-    pop.style.left = `${left}px`;
-    pop.style.top = `${top}px`;
+    if (useStudyCard) {
+      const resp = await sendMessage({
+        type: 'STUDY_SELECTION',
+        text: cleaned,
+        contextSentence: contextSentence || currentSelectionContext || '',
+        contextTitle: document.title || '',
+      });
+
+      if (!pop.isConnected) return;
+      if (!resp.ok || !resp.card) {
+        resultDiv.style.color = '#ef4444';
+        resultDiv.textContent = resp.error || '英语精学解析失败';
+        return;
+      }
+
+      renderStudyCard(body, resp.card, contextSentence || currentSelectionContext || '', actions, copyBtn);
+      positionPopover(pop, x, y);
+      return;
+    }
 
     const resp = await sendMessage({
       type: 'TRANSLATE_SINGLE',
@@ -1059,17 +1412,25 @@
         selTriggerEl = null;
       }
 
-      if (!text || text.length < 2 || text.length > 2500) return;
-      if (!shouldTranslateText(text)) return;
+      if (!shouldOfferSelectionLookup(text)) return;
 
       const activeTag = document.activeElement?.tagName;
       if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
 
       currentSelectionText = text;
+      currentSelectionContext = extractSelectionContext(sel);
+      const isStudy = settings.studyMode !== false && isEnglishSelection(text);
+
+      // Option/Alt + double-click opens English study card directly!
+      if (e.detail >= 2 && e.altKey) {
+        openSelectionPopover(currentSelectionText, e.clientX, e.clientY, currentSelectionContext);
+        return;
+      }
+
       const btn = document.createElement('button');
       btn.className = 'iat-sel-trigger';
-      btn.textContent = '译';
-      btn.title = '使用本地 AI 翻译选中内容';
+      btn.textContent = isStudy ? '词' : '译';
+      btn.title = isStudy ? '英语精学词典（音标 / 语境释义 / 生词本）' : '使用本地 AI 翻译选中内容';
       btn.style.left = `${Math.min(window.innerWidth - 44, e.clientX + 8)}px`;
       btn.style.top = `${Math.max(12, e.clientY - 36)}px`;
       btn.onmousedown = (ev) => {
@@ -1079,7 +1440,7 @@
       btn.onclick = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        openSelectionPopover(currentSelectionText, e.clientX, e.clientY);
+        openSelectionPopover(currentSelectionText, e.clientX, e.clientY, currentSelectionContext);
       };
       document.body.appendChild(btn);
       selTriggerEl = btn;
@@ -1353,10 +1714,13 @@
         });
         break;
 
-      case 'TRANSLATE_SELECTION_TEXT':
-        openSelectionPopover(msg.text || window.getSelection()?.toString() || '', window.innerWidth / 2 - 180, 120);
+      case 'TRANSLATE_SELECTION_TEXT': {
+        const sel = window.getSelection();
+        const ctx = extractSelectionContext(sel);
+        openSelectionPopover(msg.text || sel?.toString() || '', window.innerWidth / 2 - 200, 110, ctx);
         sendResponse({ ok: true });
         break;
+      }
 
       case 'SETTINGS_UPDATED': {
         const prevStyle = settings.style;

@@ -20,6 +20,7 @@ const DEFAULT_SETTINGS = {
   showFloatingButton: true,
   hoverTranslate: true,
   selectionTranslate: true,
+  studyMode: true,
   tripleSpaceTranslate: true,
   batchSize: 6,
   glossary: '',
@@ -30,6 +31,44 @@ const DEFAULT_SETTINGS = {
 async function getSettings() {
   const stored = await chrome.storage.local.get('settings');
   return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+}
+
+async function getWordbook() {
+  const stored = await chrome.storage.local.get('wordbook');
+  return Array.isArray(stored.wordbook) ? stored.wordbook : [];
+}
+
+async function saveWordbookEntry(entry) {
+  const list = await getWordbook();
+  const key = String(entry.word || '').trim().toLowerCase();
+  if (!key) return list;
+  const filtered = list.filter((it) => String(it.word || '').trim().toLowerCase() !== key);
+  const next = [
+    {
+      word: String(entry.word || '').trim(),
+      phonetic: String(entry.phonetic || ''),
+      pos: String(entry.pos || ''),
+      meaning: String(entry.meaning || ''),
+      memoryTip: String(entry.memoryTip || ''),
+      exampleEn: String(entry.exampleEn || ''),
+      exampleZh: String(entry.exampleZh || ''),
+      contextSentence: String(entry.contextSentence || ''),
+      sourceTitle: String(entry.sourceTitle || ''),
+      sourceUrl: String(entry.sourceUrl || ''),
+      savedAt: Date.now(),
+    },
+    ...filtered,
+  ].slice(0, 1000);
+  await chrome.storage.local.set({ wordbook: next });
+  return next;
+}
+
+async function deleteWordbookEntry(word) {
+  const list = await getWordbook();
+  const key = String(word || '').trim().toLowerCase();
+  const next = list.filter((it) => String(it.word || '').trim().toLowerCase() !== key);
+  await chrome.storage.local.set({ wordbook: next });
+  return next;
 }
 
 async function saveSettings(partial) {
@@ -157,7 +196,7 @@ chrome.runtime.onInstalled.addListener(() => {
     });
     chrome.contextMenus.create({
       id: 'iat-translate-selection',
-      title: '沉浸 AI 翻译：翻译选中文本',
+      title: '沉浸 AI 翻译：精学 / 翻译选中词句',
       contexts: ['selection'],
     });
   });
@@ -262,6 +301,48 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }),
         });
         return { ok: true, text: data.text || '', cached: Boolean(data.cached), durationMs: data.durationMs || 0 };
+      }
+
+      case 'STUDY_SELECTION': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(settings.serverUrl);
+        const data = await fetchJsonWithAutoStart(baseUrl, '/study', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: msg.text,
+            contextSentence: msg.contextSentence || '',
+            contextTitle: msg.contextTitle || '',
+            model: msg.model || settings.model,
+            effort: msg.effort || settings.effort,
+          }),
+        });
+        return {
+          ok: true,
+          card: data.card,
+          cached: Boolean(data.cached),
+          durationMs: data.durationMs || 0,
+        };
+      }
+
+      case 'GET_WORDBOOK': {
+        const wordbook = await getWordbook();
+        return { ok: true, wordbook };
+      }
+
+      case 'SAVE_WORD': {
+        const wordbook = await saveWordbookEntry(msg.entry || {});
+        return { ok: true, wordbook };
+      }
+
+      case 'DELETE_WORD': {
+        const wordbook = await deleteWordbookEntry(msg.word || '');
+        return { ok: true, wordbook };
+      }
+
+      case 'CLEAR_WORDBOOK': {
+        await chrome.storage.local.set({ wordbook: [] });
+        return { ok: true, wordbook: [] };
       }
 
       case 'CLEAR_CACHE': {

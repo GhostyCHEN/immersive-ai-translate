@@ -335,6 +335,195 @@ html[data-iat-display="translationOnly"] [data-iat-translated="1"] > .iat-trans 
   overflow-y: auto !important;
 }
 
+/* English Learning Study Card --------------------------------------------- */
+
+.iat-popover-study {
+  width: min(420px, calc(100vw - 24px)) !important;
+  max-height: 440px !important;
+}
+
+.iat-save-btn.iat-saved {
+  background: rgba(245, 158, 11, 0.16) !important;
+  color: #d97706 !important;
+  font-weight: 600 !important;
+}
+
+.iat-study-head {
+  margin-bottom: 10px !important;
+}
+
+.iat-study-word {
+  font-size: 18px !important;
+  font-weight: 700 !important;
+  line-height: 1.25 !important;
+  margin-bottom: 5px !important;
+}
+
+.iat-study-meta {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+}
+
+.iat-study-pos {
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  padding: 1px 6px !important;
+  border-radius: 5px !important;
+  background: rgba(59, 130, 246, 0.14) !important;
+  color: #2563eb !important;
+}
+
+.iat-study-phonetic {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 12px !important;
+  color: var(--iat-muted) !important;
+}
+
+.iat-tts-btn {
+  all: unset;
+  font-size: 11px !important;
+  padding: 2px 7px !important;
+  border-radius: 6px !important;
+  background: rgba(148, 163, 184, 0.15) !important;
+  color: inherit !important;
+  cursor: pointer !important;
+  transition: background-color 0.12s ease !important;
+}
+
+.iat-tts-btn:hover {
+  background: rgba(59, 130, 246, 0.18) !important;
+  color: #2563eb !important;
+}
+
+.iat-study-context-box {
+  padding: 8px 10px !important;
+  border-radius: 8px !important;
+  background: rgba(59, 130, 246, 0.09) !important;
+  border-left: 3px solid #3b82f6 !important;
+  margin-bottom: 9px !important;
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  line-height: 1.55 !important;
+}
+
+.iat-study-tag {
+  display: inline-block !important;
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  padding: 1px 5px !important;
+  margin-right: 6px !important;
+  border-radius: 4px !important;
+  background: #2563eb !important;
+  color: #ffffff !important;
+  vertical-align: 1px !important;
+}
+
+.iat-study-list {
+  margin: 0 0 8px 16px !important;
+  padding: 0 !important;
+  font-size: 12.5px !important;
+  line-height: 1.55 !important;
+}
+
+.iat-study-list li {
+  margin-bottom: 3px !important;
+}
+
+.iat-study-tip {
+  font-size: 12px !important;
+  padding: 7px 9px !important;
+  border-radius: 8px !important;
+  background: rgba(245, 158, 11, 0.10) !important;
+  margin-bottom: 8px !important;
+  line-height: 1.55 !important;
+}
+
+.iat-study-chips {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 5px !important;
+  margin-bottom: 9px !important;
+}
+
+.iat-study-chip {
+  font-size: 11.5px !important;
+  padding: 2px 8px !important;
+  border-radius: 999px !important;
+  background: rgba(148, 163, 184, 0.14) !important;
+}
+
+.iat-study-examples {
+  border-top: 1px dashed rgba(148, 163, 184, 0.3) !important;
+  padding-top: 8px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 7px !important;
+}
+
+.iat-study-ex-en {
+  font-size: 12.5px !important;
+  line-height: 1.5 !important;
+  cursor: pointer !important;
+}
+
+.iat-study-ex-en:hover {
+  color: #2563eb !important;
+}
+
+.iat-study-ex-zh {
+  font-size: 12px !important;
+  color: var(--iat-muted) !important;
+  margin-top: 2px !important;
+}
+
+.iat-study-sentence-zh {
+  font-size: 14px !important;
+  font-weight: 600 !important;
+  line-height: 1.6 !important;
+  margin-bottom: 8px !important;
+}
+
+.iat-study-section-title {
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  color: var(--iat-muted) !important;
+  margin: 10px 0 6px !important;
+}
+
+.iat-study-vocab-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+  margin-bottom: 8px !important;
+}
+
+.iat-study-vocab-row {
+  display: flex !important;
+  align-items: flex-start !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  padding: 6px 8px !important;
+  border-radius: 8px !important;
+  background: rgba(148, 163, 184, 0.10) !important;
+}
+
+.iat-study-vocab-word {
+  cursor: pointer !important;
+  font-size: 13px !important;
+}
+
+.iat-study-vocab-word:hover {
+  color: #2563eb !important;
+}
+
+.iat-study-vocab-meaning {
+  font-size: 12px !important;
+  color: var(--iat-muted) !important;
+  margin-top: 2px !important;
+}
+
 /* Toast Notification ------------------------------------------------------ */
 
 .iat-toast {

@@ -108,6 +108,10 @@
         <input type="checkbox" id="selectionToggle" class="switch" />
       </label>
       <label class="toggle-row">
+        <span>英语精学卡片（音标 / 语境释义 / 例句）</span>
+        <input type="checkbox" id="studyModeToggle" class="switch" />
+      </label>
+      <label class="toggle-row">
         <span>输入框连按 3 次空格中译英</span>
         <input type="checkbox" id="tripleSpaceToggle" class="switch" />
       </label>
@@ -120,6 +124,18 @@
         <input type="checkbox" id="blockDomainToggle" class="switch" />
       </label>
     </section>
+
+    <!-- Wordbook (English Learning) -->
+    <details class="advanced" id="wordbookDrawer">
+      <summary>生词本 (<span id="wordbookCount">0</span>)</summary>
+      <div class="advanced-body">
+        <div class="footer-tools">
+          <button id="exportAnkiBtn" class="btn-outline">导出 Anki CSV</button>
+          <button id="copyMarkdownBtn" class="btn-outline">复制 Markdown</button>
+        </div>
+        <div id="wordbookList" class="wordbook-list"></div>
+      </div>
+    </details>
 
     <!-- Advanced Settings -->
     <details class="advanced">

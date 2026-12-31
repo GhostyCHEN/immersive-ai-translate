@@ -880,6 +880,153 @@ async function translateBatch(items, options) {
 }
 
 // ---------------------------------------------------------------------------
+// English Learning Lookup (`/study`) — Word/Phrase Card & Sentence Breakdown
+// ---------------------------------------------------------------------------
+
+function isWordOrShortPhrase(text) {
+  const cleaned = String(text || '').trim();
+  if (!cleaned || cleaned.length > 48) return false;
+  if (/[.!?。！？\n]/.test(cleaned)) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 4;
+}
+
+function buildStudyPrompt({ text, contextSentence, contextTitle, mode }) {
+  const ctxLines = [];
+  if (contextTitle) ctxLines.push(`网页标题：${contextTitle.slice(0, 100)}`);
+  if (contextSentence) ctxLines.push(`所在原句：${contextSentence.slice(0, 320)}`);
+  const ctxBlock = ctxLines.length > 0 ? `${ctxLines.join('\n')}\n` : '';
+
+  if (mode === 'word') {
+    return [
+      '你是一位专业、精炼的英语学习导师。请针对下面选中的英文单词或短语，输出一份用于英语学习的 JSON 对象。',
+      ctxBlock.trim(),
+      `目标词/短语：${text}`,
+      '',
+      '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。字段如下：',
+      '{',
+      '  "mode": "word",',
+      '  "word": "规范词形或短语（如原词即可）",',
+      '  "phonetic": "国际音标（如 /ˈfrɪk.ʃən/，短语可写核心词音标）",',
+      '  "pos": "当前语境词性（如 n. / v. / adj. / adv. / phrase）",',
+      '  "contextMeaning": "在当前所在原句中的精准中文释义（1句话以内，最贴合语境）",',
+      '  "commonMeanings": ["常见核心释义1（带词性）", "常见核心释义2"],',
+      '  "memoryTip": "极简词根词缀拆解或记忆联想（1句话，短语写结构拆解）",',
+      '  "collocations": ["常用搭配1 - 中文", "常用搭配2 - 中文"],',
+      '  "examples": [{"en": "地道简短英文例句", "zh": "自然中文翻译"}]',
+      '}',
+    ]
+      .filter((l) => l !== undefined)
+      .join('\n');
+  }
+
+  return [
+    '你是一位专业、精炼的英语精读老师。请解析下面选中的英文句子/片段，输出一份用于英语学习的 JSON 对象。',
+    ctxBlock.trim(),
+    `选中英文：${text}`,
+    '',
+    '严格要求：只输出一个合法 JSON 对象，不要解释、不要 Markdown 代码块、不要调用任何工具。字段如下：',
+    '{',
+    '  "mode": "sentence",',
+    '  "translation": "地道自然的简体中文翻译",',
+    '  "keyVocab": [',
+    '    {"word": "核心生词或地道短语", "phonetic": "/音标/", "meaning": "在本句中的简明中文释义"}',
+    '  ],',
+    '  "grammarTip": "1~2句极简句式/语法/地道表达亮点点拨（无明显难点可写核心表达亮点）"',
+    '}',
+    '注意：keyVocab 精选 2~4 个最值得学习的词或短语即可。',
+  ]
+    .filter((l) => l !== undefined)
+    .join('\n');
+}
+
+async function studySelection(options) {
+  const start = Date.now();
+  const text = String(options.text || '').trim();
+  const contextSentence = String(options.contextSentence || '').trim().slice(0, 320);
+  const contextTitle = String(options.contextTitle || '').trim().slice(0, 100);
+  const mode = isWordOrShortPhrase(text) ? 'word' : 'sentence';
+  const effectiveModel = await resolveEffectiveModel(options.model || 'auto-fast');
+  const effort = options.effort || 'low';
+
+  const cacheKey = cache.makeKey(
+    `${text}|${contextSentence.slice(0, 120)}`,
+    `study:${mode}`,
+    'en-zh',
+    effectiveModel
+  );
+  const cachedRaw = cache.get(cacheKey);
+  if (cachedRaw !== undefined) {
+    try {
+      const card = JSON.parse(cachedRaw);
+      stats.cacheHits += 1;
+      stats.totalTranslated += 1;
+      return { ok: true, card, cached: true, modelUsed: effectiveModel, durationMs: Date.now() - start };
+    } catch {
+      // Ignore corrupt cached JSON
+    }
+  }
+
+  const card = await runWithLimit(async () => {
+    const fullPrompt = buildStudyPrompt({ text, contextSentence, contextTitle, mode });
+    const raw = await invokeCli({ fullPrompt, model: effectiveModel, effort });
+    const parsed = extractJsonObject(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const preview = String(raw || '(空输出)').replace(/\s+/g, ' ').slice(0, 180);
+      const err = new Error(`英语精学解析失败：${preview}`);
+      err.code = 'PARSE_ERROR';
+      throw err;
+    }
+    return {
+      mode: parsed.mode === 'sentence' || mode === 'sentence' ? 'sentence' : 'word',
+      word: String(parsed.word || text),
+      phonetic: String(parsed.phonetic || ''),
+      pos: String(parsed.pos || ''),
+      contextMeaning: String(parsed.contextMeaning || parsed.translation || ''),
+      commonMeanings: Array.isArray(parsed.commonMeanings)
+        ? parsed.commonMeanings.map(String).slice(0, 4)
+        : [],
+      memoryTip: String(parsed.memoryTip || ''),
+      collocations: Array.isArray(parsed.collocations)
+        ? parsed.collocations.map(String).slice(0, 4)
+        : [],
+      examples: Array.isArray(parsed.examples)
+        ? parsed.examples
+            .filter((e) => e && e.en)
+            .slice(0, 2)
+            .map((e) => ({ en: String(e.en), zh: String(e.zh || '') }))
+        : [],
+      translation: String(parsed.translation || parsed.contextMeaning || ''),
+      keyVocab: Array.isArray(parsed.keyVocab)
+        ? parsed.keyVocab
+            .filter((v) => v && v.word)
+            .slice(0, 5)
+            .map((v) => ({
+              word: String(v.word),
+              phonetic: String(v.phonetic || ''),
+              meaning: String(v.meaning || ''),
+            }))
+        : [],
+      grammarTip: String(parsed.grammarTip || ''),
+    };
+  });
+
+  stats.totalTranslated += 1;
+  const elapsed = Date.now() - start;
+  stats.lastDurationMs = elapsed;
+  cache.set(cacheKey, JSON.stringify(card));
+  console.log(`[study] mode=${card.mode} 模型=${effectiveModel} 词句="${text.slice(0, 32)}" 耗时=${elapsed}ms`);
+
+  return {
+    ok: true,
+    card,
+    cached: false,
+    modelUsed: effectiveModel,
+    durationMs: elapsed,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Models Discovery (cached for 5 minutes)
 // ---------------------------------------------------------------------------
 
@@ -1105,6 +1252,22 @@ async function handleRequest(req, res) {
       });
     }
 
+    if (req.method === 'POST' && pathname === '/study') {
+      const body = await readJsonBody(req);
+      const text = String(body.text || '').trim();
+      if (!text) {
+        return sendJson(res, 400, { error: 'Missing text' });
+      }
+      const data = await studySelection({
+        text,
+        contextSentence: body.contextSentence || '',
+        contextTitle: body.contextTitle || '',
+        model: body.model || 'auto-fast',
+        effort: body.effort || 'low',
+      });
+      return sendJson(res, 200, data);
+    }
+
     if (req.method === 'POST' && pathname === '/cache/clear') {
       cache.clear();
       return sendJson(res, 200, { ok: true, cacheSize: cache.size });
@@ -1189,6 +1352,8 @@ if (require.main === module) {
     parseWindowsRegistryProxy,
     parseGlossaryLines,
     pickFastModel,
+    isWordOrShortPhrase,
+    studySelection,
     translateBatch,
     cache,
   };

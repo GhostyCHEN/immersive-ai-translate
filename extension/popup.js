@@ -85,6 +85,7 @@ function renderSettingsUI() {
   $('showFloatingToggle').checked = Boolean(settings.showFloatingButton);
   $('hoverToggle').checked = Boolean(settings.hoverTranslate);
   $('selectionToggle').checked = Boolean(settings.selectionTranslate);
+  $('studyModeToggle').checked = settings.studyMode !== false;
   $('tripleSpaceToggle').checked = settings.tripleSpaceTranslate !== false;
   $('serverUrlInput').value = settings.serverUrl || 'http://127.0.0.1:17865';
   $('batchSizeInput').value = settings.batchSize || 6;
@@ -206,6 +207,103 @@ async function checkHealth(refresh = false) {
   alertBanner.classList.add('hidden');
 }
 
+let currentWordbook = [];
+
+function speakWord(text) {
+  if (!text || !window.speechSynthesis) return;
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(String(text));
+    u.lang = 'en-US';
+    u.rate = 0.94;
+    window.speechSynthesis.speak(u);
+  } catch {}
+}
+
+function renderWordbook(list) {
+  currentWordbook = Array.isArray(list) ? list : [];
+  $('wordbookCount').textContent = String(currentWordbook.length);
+  const container = $('wordbookList');
+  container.textContent = '';
+
+  if (currentWordbook.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'wordbook-empty';
+    empty.textContent = '在英文网页划选单词后点击「词」→「☆ 收藏」，生词就会保存在这里。';
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const item of currentWordbook) {
+    const row = document.createElement('div');
+    row.className = 'wordbook-item';
+
+    const main = document.createElement('div');
+    main.className = 'wordbook-main';
+
+    const head = document.createElement('div');
+    head.className = 'wordbook-head';
+    const w = document.createElement('span');
+    w.className = 'wordbook-word';
+    w.textContent = item.word;
+    head.appendChild(w);
+    if (item.phonetic) {
+      const ph = document.createElement('span');
+      ph.className = 'wordbook-ph';
+      ph.textContent = item.phonetic;
+      head.appendChild(ph);
+    }
+    main.appendChild(head);
+
+    const m = document.createElement('div');
+    m.className = 'wordbook-meaning';
+    m.textContent = item.pos ? `${item.pos} ${item.meaning}` : item.meaning;
+    main.appendChild(m);
+
+    if (item.contextSentence) {
+      const ctx = document.createElement('div');
+      ctx.className = 'wordbook-ctx';
+      ctx.textContent = item.contextSentence;
+      ctx.title = item.contextSentence;
+      main.appendChild(ctx);
+    }
+
+    const btns = document.createElement('div');
+    btns.className = 'wordbook-btns';
+
+    const playBtn = document.createElement('button');
+    playBtn.className = 'wb-btn';
+    playBtn.textContent = '🔊';
+    playBtn.title = '朗读';
+    playBtn.onclick = () => speakWord(item.word);
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'wb-btn wb-btn-del';
+    delBtn.textContent = '✕';
+    delBtn.title = '已掌握，移出生词本';
+    delBtn.onclick = async () => {
+      const resp = await bgMessage({ type: 'DELETE_WORD', word: item.word });
+      if (resp?.ok) renderWordbook(resp.wordbook);
+    };
+
+    btns.appendChild(playBtn);
+    btns.appendChild(delBtn);
+
+    row.appendChild(main);
+    row.appendChild(btns);
+    container.appendChild(row);
+  }
+}
+
+async function loadWordbook() {
+  const resp = await bgMessage({ type: 'GET_WORDBOOK' });
+  if (resp?.ok) renderWordbook(resp.wordbook);
+}
+
+function csvCell(val) {
+  return `"${String(val || '').replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+}
+
 async function init() {
   // 1. Load settings
   const settingsResp = await bgMessage({ type: 'GET_SETTINGS' });
@@ -230,6 +328,7 @@ async function init() {
 
   renderSettingsUI();
   renderToggleBtn();
+  loadWordbook();
   const kbdEl = document.querySelector('#toggleBtn .kbd');
   if (kbdEl) kbdEl.textContent = IS_MAC ? 'Option+T' : 'Alt+T';
   checkHealth(false);
@@ -330,9 +429,59 @@ async function init() {
   $('selectionToggle').addEventListener('change', (e) =>
     updateSetting({ selectionTranslate: e.target.checked })
   );
+  $('studyModeToggle').addEventListener('change', (e) =>
+    updateSetting({ studyMode: e.target.checked })
+  );
   $('tripleSpaceToggle').addEventListener('change', (e) =>
     updateSetting({ tripleSpaceTranslate: e.target.checked })
   );
+
+  $('exportAnkiBtn').addEventListener('click', () => {
+    if (currentWordbook.length === 0) return;
+    const rows = [
+      ['Front', 'Back', 'Context', 'Source'].map(csvCell).join(','),
+      ...currentWordbook.map((it) => {
+        const front = it.phonetic ? `${it.word} ${it.phonetic}` : it.word;
+        const back = [
+          it.pos ? `${it.pos} ${it.meaning}` : it.meaning,
+          it.memoryTip ? `助记：${it.memoryTip}` : '',
+          it.exampleEn ? `${it.exampleEn} (${it.exampleZh || ''})` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        return [front, back, it.contextSentence || '', it.sourceTitle || ''].map(csvCell).join(',');
+      }),
+    ];
+    const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `english-wordbook-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  $('copyMarkdownBtn').addEventListener('click', async () => {
+    if (currentWordbook.length === 0) return;
+    const md = [
+      '# 英语生词本',
+      '',
+      ...currentWordbook.map((it) => {
+        const lines = [
+          `## ${it.word} ${it.phonetic ? `\`${it.phonetic}\`` : ''} ${it.pos || ''}`.trim(),
+          `- **释义**：${it.meaning}`,
+        ];
+        if (it.memoryTip) lines.push(`- **助记**：${it.memoryTip}`);
+        if (it.exampleEn) lines.push(`- **例句**：${it.exampleEn}（${it.exampleZh || ''}）`);
+        if (it.contextSentence) lines.push(`- **原句**：> ${it.contextSentence}`);
+        if (it.sourceUrl) lines.push(`- **来源**：[${it.sourceTitle || it.sourceUrl}](${it.sourceUrl})`);
+        return lines.join('\n');
+      }),
+    ].join('\n\n');
+    await navigator.clipboard.writeText(md);
+    $('copyMarkdownBtn').textContent = '已复制';
+    setTimeout(() => ($('copyMarkdownBtn').textContent = '复制 Markdown'), 1500);
+  });
 
   $('autoDomainToggle').addEventListener('change', async (e) => {
     if (!currentHost) return;
