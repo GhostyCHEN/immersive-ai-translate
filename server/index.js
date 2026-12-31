@@ -128,6 +128,308 @@ function resolveCliBinary() {
 const CLI = resolveCliBinary();
 
 // ---------------------------------------------------------------------------
+// Locate Local Speech-to-Text (ASR) Engine for Live Video Audio Translation
+// Supports: whisper-cli (whisper.cpp), mlx_whisper, whisper, faster-whisper
+// ---------------------------------------------------------------------------
+
+const WHISPER_MODEL_DIR = path.join(CACHE_DIR, 'whisper');
+fs.mkdirSync(WHISPER_MODEL_DIR, { recursive: true });
+
+function findWhisperModelFile() {
+  if (process.env.WHISPER_MODEL && fileExistsExecutable(process.env.WHISPER_MODEL)) {
+    return process.env.WHISPER_MODEL;
+  }
+  const home = os.homedir();
+  const searchDirs = [
+    WHISPER_MODEL_DIR,
+    path.join(home, '.cache', 'whisper'),
+    path.join(home, '.local', 'share', 'whisper'),
+    '/opt/homebrew/share/whisper-cpp',
+    '/usr/local/share/whisper-cpp',
+  ];
+  // Prefer best speed/accuracy models for Japanese first
+  const preferredFiles = [
+    'ggml-large-v3-turbo-q5_0.bin',
+    'ggml-large-v3-turbo.bin',
+    'ggml-small.bin',
+    'ggml-medium.bin',
+    'ggml-base.bin',
+    'ggml-tiny.bin',
+  ];
+  for (const dir of searchDirs) {
+    for (const name of preferredFiles) {
+      const full = path.join(dir, name);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      } catch {}
+    }
+    try {
+      if (fs.existsSync(dir)) {
+        const anyBin = fs.readdirSync(dir).find((f) => /^ggml-.*\.bin$/i.test(f));
+        if (anyBin) return path.join(dir, anyBin);
+      }
+    } catch {}
+  }
+  return '';
+}
+
+function resolveAsrEngine() {
+  const home = os.homedir();
+
+  // 1. Custom env override
+  if (process.env.WHISPER_BIN && fileExistsExecutable(process.env.WHISPER_BIN)) {
+    return {
+      engine: 'whisper-cpp',
+      bin: process.env.WHISPER_BIN,
+      modelPath: findWhisperModelFile(),
+    };
+  }
+
+  // 2. whisper.cpp (`whisper-cli` or `whisper-cpp`) — fastest native Metal/CPU binary
+  const cppNames = IS_WIN ? ['whisper-cli', 'whisper-cpp', 'main'] : ['whisper-cli', 'whisper-cpp'];
+  const cppExtraPaths = IS_WIN
+    ? [
+        path.join(WHISPER_MODEL_DIR, 'whisper-cli.exe'),
+        path.join(home, '.local', 'bin', 'whisper-cli.exe'),
+      ]
+    : [
+        '/opt/homebrew/bin/whisper-cli',
+        '/usr/local/bin/whisper-cli',
+        path.join(home, '.local', 'bin', 'whisper-cli'),
+        '/opt/homebrew/bin/whisper-cpp',
+      ];
+  for (const p of cppExtraPaths) {
+    if (fileExistsExecutable(p)) {
+      return { engine: 'whisper-cpp', bin: p, modelPath: findWhisperModelFile() };
+    }
+  }
+  for (const name of cppNames) {
+    const found = findInPath(name);
+    if (found) {
+      return { engine: 'whisper-cpp', bin: found, modelPath: findWhisperModelFile() };
+    }
+  }
+
+  // 3. mlx_whisper (Apple Silicon)
+  const mlxFound = findInPath('mlx_whisper');
+  if (mlxFound) {
+    return { engine: 'mlx_whisper', bin: mlxFound, modelPath: process.env.MLX_WHISPER_MODEL || 'mlx-community/whisper-small-mlx' };
+  }
+
+  // 4. OpenAI whisper CLI
+  const pyWhisper = findInPath('whisper');
+  if (pyWhisper) {
+    return { engine: 'whisper', bin: pyWhisper, modelPath: process.env.WHISPER_MODEL_NAME || 'small' };
+  }
+
+  return null;
+}
+
+function getAsrStatus() {
+  const detected = resolveAsrEngine();
+  if (!detected) {
+    return {
+      available: false,
+      engine: null,
+      binaryPath: null,
+      modelPath: '',
+      reason: 'MISSING_ENGINE',
+      installHint: IS_WIN
+        ? 'powershell -ExecutionPolicy Bypass -File .\\install-asr-windows.ps1'
+        : './install-asr-macos.sh',
+    };
+  }
+  if (detected.engine === 'whisper-cpp' && !detected.modelPath) {
+    return {
+      available: false,
+      engine: detected.engine,
+      binaryPath: detected.bin,
+      modelPath: '',
+      reason: 'MISSING_MODEL',
+      installHint: IS_WIN
+        ? 'powershell -ExecutionPolicy Bypass -File .\\install-asr-windows.ps1'
+        : './install-asr-macos.sh',
+    };
+  }
+  return {
+    available: true,
+    engine: detected.engine,
+    binaryPath: detected.bin,
+    modelPath: detected.modelPath,
+    reason: 'OK',
+    installHint: '',
+  };
+}
+
+// Common Whisper hallucinations on silence/music in Japanese videos
+const WHISPER_HALLUCINATION_RE =
+  /^(ご視聴ありがとうございました|チャンネル登録|高評価|お疲れ様でした|字幕制作|音楽|拍手|笑い|\[.*\]|\(.*\)|（.*）|♪+|…+|\.+|\s*)$/;
+
+function cleanAsrTranscript(raw) {
+  const text = stripAnsi(String(raw || ''))
+    .replace(/\[[0-9:.,\s->]+\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || text.length < 2) return '';
+  if (WHISPER_HALLUCINATION_RE.test(text)) return '';
+  return text;
+}
+
+function runLocalAsr(wavPath, langCode = 'ja') {
+  return new Promise((resolve, reject) => {
+    const status = getAsrStatus();
+    if (!status.available) {
+      const err = new Error(
+        status.reason === 'MISSING_MODEL'
+          ? '已检测到 whisper-cli，但缺少语音模型文件，请运行 ./install-asr-macos.sh 下载日语语音模型。'
+          : '未检测到本地语音识别引擎（whisper-cpp），请先在项目目录运行 ./install-asr-macos.sh（Windows 运行 install-asr-windows.ps1）。'
+      );
+      err.code = 'ASR_NOT_INSTALLED';
+      return reject(err);
+    }
+
+    const lang = ['ja', 'en', 'ko', 'auto'].includes(langCode) ? langCode : 'ja';
+    let args = [];
+
+    if (status.engine === 'whisper-cpp') {
+      args = [
+        '-m', status.modelPath,
+        '-f', wavPath,
+        '-l', lang,
+        '-nt', // no timestamps
+        '-np', // no prints (only transcript on stdout)
+        '--no-fallback',
+      ];
+    } else if (status.engine === 'mlx_whisper') {
+      const outDir = path.dirname(wavPath);
+      args = [wavPath, '--model', status.modelPath, '--output-format', 'txt', '--output-dir', outDir];
+      if (lang !== 'auto') args.push('--language', lang);
+    } else {
+      const outDir = path.dirname(wavPath);
+      args = [wavPath, '--model', status.modelPath, '--output_format', 'txt', '--output_dir', outDir];
+      if (lang !== 'auto') args.push('--language', lang);
+    }
+
+    const isWinCmdShim = IS_WIN && /\.(cmd|bat)$/i.test(status.binaryPath);
+    const child = spawn(status.binaryPath, args, {
+      cwd: WORKDIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: isWinCmdShim,
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGTERM');
+      const err = new Error('本地语音识别超时');
+      err.code = 'ASR_TIMEOUT';
+      reject(err);
+    }, 30000);
+
+    child.stdout.on('data', (c) => (stdout += c.toString('utf8')));
+    child.stderr.on('data', (c) => (stderr += c.toString('utf8')));
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      err.code = 'ASR_ERROR';
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const err = new Error((stderr || stdout || `ASR exited with code ${code}`).trim().slice(0, 300));
+        err.code = 'ASR_ERROR';
+        return reject(err);
+      }
+
+      if (status.engine === 'whisper-cpp') {
+        return resolve({ text: cleanAsrTranscript(stdout), engine: status.engine });
+      }
+      // File-based output for whisper / mlx_whisper
+      const txtFile = wavPath.replace(/\.wav$/i, '.txt');
+      let transcript = stdout;
+      try {
+        if (fs.existsSync(txtFile)) {
+          transcript = fs.readFileSync(txtFile, 'utf8');
+          fs.unlinkSync(txtFile);
+        }
+      } catch {}
+      resolve({ text: cleanAsrTranscript(transcript), engine: status.engine });
+    });
+  });
+}
+
+async function asrAndTranslateAudio(options) {
+  const start = Date.now();
+  const audioBase64 = String(options.audioBase64 || '');
+  if (!audioBase64) {
+    const err = new Error('Missing audioBase64');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const lang = options.sourceLang || 'ja';
+  const wavBuf = Buffer.from(audioBase64, 'base64');
+  if (wavBuf.length < 2000 || wavBuf.length > 8 * 1024 * 1024) {
+    return { ok: true, original: '', translated: '', skipped: true, durationMs: Date.now() - start };
+  }
+
+  const wavPath = path.join(WORKDIR, `asr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
+  fs.writeFileSync(wavPath, wavBuf);
+
+  try {
+    const asrStart = Date.now();
+    const { text: original, engine: asrEngine } = await runLocalAsr(wavPath, lang);
+    const asrMs = Date.now() - asrStart;
+
+    if (!original) {
+      return { ok: true, original: '', translated: '', asrEngine, asrMs, durationMs: Date.now() - start };
+    }
+
+    const langLabel =
+      lang === 'ja' ? '日语（视频口语字幕）' : lang === 'ko' ? '韩语（视频字幕）' : lang === 'en' ? '英语（视频字幕）' : 'auto';
+
+    const trStart = Date.now();
+    const tr = await translateBatch([{ id: '0', text: original }], {
+      targetLang: '简体中文',
+      sourceLang: langLabel,
+      style: 'subtitle',
+      model: options.model || 'auto-fast',
+      effort: options.effort || 'low',
+      contextTitle: options.contextTitle || '',
+      prevContext: options.prevContext || '',
+      glossary: options.glossary || '',
+    });
+    const translateMs = Date.now() - trStart;
+    const translated = tr.results[0]?.text || '';
+    console.log(`[asr-live] ${asrEngine}(${asrMs}ms) + agy(${translateMs}ms) | "${original.slice(0, 28)}" -> "${translated.slice(0, 28)}"`);
+
+    return {
+      ok: true,
+      original,
+      translated,
+      asrEngine,
+      asrMs,
+      translateMs,
+      durationMs: Date.now() - start,
+    };
+  } finally {
+    try {
+      if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+    } catch {}
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Auto-detect OS System Proxy (macOS scutil & Windows Internet Settings)
 // so `agy` matches the proxy used by Antigravity desktop app
 // ---------------------------------------------------------------------------
@@ -1312,6 +1614,7 @@ async function handleRequest(req, res) {
         queuedJobs: jobQueue.length,
         maxConcurrency: MAX_CONCURRENCY,
         stats,
+        asr: getAsrStatus(),
       });
     }
 
@@ -1388,6 +1691,20 @@ async function handleRequest(req, res) {
         count: body.count || 10,
         model: body.model || 'auto-fast',
         effort: body.effort || 'low',
+      });
+      return sendJson(res, 200, data);
+    }
+
+    if (req.method === 'POST' && pathname === '/asr-translate') {
+      const body = await readJsonBody(req);
+      const data = await asrAndTranslateAudio({
+        audioBase64: body.audioBase64,
+        sourceLang: body.sourceLang || 'ja',
+        model: body.model || 'auto-fast',
+        effort: body.effort || 'low',
+        contextTitle: body.contextTitle || '',
+        prevContext: body.prevContext || '',
+        glossary: body.glossary || '',
       });
       return sendJson(res, 200, data);
     }
@@ -1479,6 +1796,9 @@ if (require.main === module) {
     isWordOrShortPhrase,
     studySelection,
     extractArticleVocab,
+    getAsrStatus,
+    cleanAsrTranscript,
+    asrAndTranslateAudio,
     translateBatch,
     cache,
   };

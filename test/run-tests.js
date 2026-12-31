@@ -17,6 +17,16 @@ const { spawn } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'iat-suite-'));
 const mockAgy = path.join(tmpDir, process.platform === 'win32' ? 'mock-agy.cmd' : 'mock-agy');
+const mockWhisper = path.join(tmpDir, process.platform === 'win32' ? 'mock-whisper.cmd' : 'mock-whisper');
+const mockModel = path.join(tmpDir, 'ggml-small.bin');
+fs.writeFileSync(mockModel, 'dummy-model');
+fs.writeFileSync(
+  mockWhisper,
+  `#!${process.execPath}
+console.log('[00:00.000 --> 00:02.500] 今日は本当にいい天気ですね');
+`,
+  { mode: 0o755 }
+);
 
 fs.writeFileSync(
   mockAgy,
@@ -80,6 +90,8 @@ console.log(JSON.stringify(out));
 );
 
 process.env.AGY_BIN = mockAgy;
+process.env.WHISPER_BIN = mockWhisper;
+process.env.WHISPER_MODEL = mockModel;
 process.env.HOME = tmpDir;
 
 const srv = require(path.join(ROOT, 'server', 'index.js'));
@@ -145,6 +157,10 @@ async function testNativeHostPing() {
       const m = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
       assert.equal(m.manifest_version, 3);
       assert.ok(m.permissions.includes('nativeMessaging'));
+      assert.ok(m.permissions.includes('tabCapture'));
+      assert.ok(m.permissions.includes('offscreen'));
+      assert.ok(fs.existsSync(path.join(extDir, 'offscreen.html')));
+      assert.ok(fs.existsSync(path.join(extDir, 'offscreen.js')));
       assert.ok(m.commands['toggle-translate']);
       assert.ok(m.commands['toggle-display-mode']);
       for (const f of [
@@ -254,6 +270,20 @@ async function testNativeHostPing() {
       assert.equal(ex.status, 200);
       assert.equal(ex.json.summary, '测试导读总结');
       assert.equal(ex.json.items.length, 1);
+    });
+
+    await run('POST /asr-translate (Japanese audio WAV -> Whisper ASR -> agy subtitle)', async () => {
+      assert.equal(srv.cleanAsrTranscript('ご視聴ありがとうございました'), '');
+      assert.equal(srv.cleanAsrTranscript('[00:00.000 --> 00:02.000] すごいですね'), 'すごいですね');
+      const dummyWav = Buffer.alloc(3200, 1).toString('base64');
+      const asr = await callHandler('POST', '/asr-translate', {
+        audioBase64: dummyWav,
+        sourceLang: 'ja',
+        prevContext: 'おはよう -> 早安',
+      });
+      assert.equal(asr.status, 200);
+      assert.equal(asr.json.original, '今日は本当にいい天気ですね');
+      assert.ok(asr.json.translated.includes('今日は本当にいい天気ですね'));
     });
 
     await run('POST /cache/clear', async () => {

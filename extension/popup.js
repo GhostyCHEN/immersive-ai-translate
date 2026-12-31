@@ -10,11 +10,16 @@ const START_CMD = IS_WIN ? 'start.bat' : './start.sh';
 const INSTALL_NATIVE_CMD = IS_WIN
   ? 'powershell -ExecutionPolicy Bypass -File .\\install-native-host-windows.ps1'
   : './install-native-host.sh';
+const INSTALL_ASR_CMD = IS_WIN
+  ? 'powershell -ExecutionPolicy Bypass -File .\\install-asr-windows.ps1'
+  : './install-asr-macos.sh';
 
 let settings = null;
 let currentTab = null;
 let currentHost = '';
 let isPageTranslating = false;
+let isLiveAsrActive = false;
+let asrReady = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,6 +52,33 @@ async function updateSetting(partial) {
   if (resp.ok) {
     settings = resp.settings;
   }
+}
+
+function renderLiveAsrUI(asrInfo) {
+  const btn = $('liveAsrBtn');
+  const statusEl = $('asrStatusText');
+  const hintEl = $('asrInstallHint');
+  const cmdEl = $('asrInstallCmd');
+
+  if (asrInfo) {
+    asrReady = Boolean(asrInfo.available);
+    if (asrInfo.available) {
+      statusEl.textContent = isLiveAsrActive
+        ? '🔴 正在捕获当前页视频音频并实时翻译…'
+        : `就绪（${asrInfo.engine || 'whisper-cpp'} · 日/英/韩）`;
+      hintEl.classList.add('hidden');
+    } else {
+      statusEl.textContent =
+        asrInfo.reason === 'MISSING_MODEL' ? '需下载本地日语语音模型' : '需安装本地 Whisper 语音引擎';
+      cmdEl.textContent = asrInfo.installHint || INSTALL_ASR_CMD;
+      hintEl.classList.remove('hidden');
+    }
+  } else if (isLiveAsrActive) {
+    statusEl.textContent = '🔴 正在捕获当前页视频音频并实时翻译…';
+  }
+
+  btn.classList.toggle('active', isLiveAsrActive);
+  btn.textContent = isLiveAsrActive ? '⏹ 停止听译' : '开启听译';
 }
 
 function renderToggleBtn() {
@@ -172,6 +204,7 @@ async function checkHealth(refresh = false) {
   const h = resp.health;
   $('cacheCount').textContent = String(h.cacheSize ?? 0);
   populateModels(h.models || [], h.recommendedFastModel || '');
+  renderLiveAsrUI(h.asr || null);
   oneClickBtn.classList.add('hidden');
   stopServerBtn.classList.remove('hidden');
 
@@ -332,8 +365,14 @@ async function init() {
     }
   }
 
+  const asrState = await bgMessage({ type: 'GET_LIVE_ASR_STATE' });
+  if (asrState?.ok) {
+    isLiveAsrActive = Boolean(asrState.active && asrState.tabId === currentTab?.id);
+  }
+
   renderSettingsUI();
   renderToggleBtn();
+  renderLiveAsrUI(null);
   loadWordbook();
   const kbdEl = document.querySelector('#toggleBtn .kbd');
   if (kbdEl) kbdEl.textContent = IS_MAC ? 'Option+T' : 'Alt+T';
@@ -387,6 +426,49 @@ async function init() {
     await navigator.clipboard.writeText(cmd);
     $('copyCmdBtn').textContent = '已复制';
     setTimeout(() => ($('copyCmdBtn').textContent = '复制'), 1500);
+  });
+
+  $('copyAsrCmdBtn').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('asrInstallCmd').textContent || INSTALL_ASR_CMD);
+    $('copyAsrCmdBtn').textContent = '已复制';
+    setTimeout(() => ($('copyAsrCmdBtn').textContent = '复制'), 1500);
+  });
+
+  $('liveAsrBtn').addEventListener('click', async () => {
+    if (!currentTab?.id) return;
+    const btn = $('liveAsrBtn');
+    btn.disabled = true;
+    try {
+      if (isLiveAsrActive) {
+        await bgMessage({ type: 'STOP_LIVE_ASR' });
+        isLiveAsrActive = false;
+        renderLiveAsrUI({ available: asrReady, engine: 'whisper-cpp' });
+        return;
+      }
+
+      const lang = settings?.subtitleSourceLang === 'auto' ? 'ja' : settings?.subtitleSourceLang || 'ja';
+      btn.textContent = '启动中…';
+      const resp = await bgMessage({
+        type: 'START_LIVE_ASR',
+        tabId: currentTab.id,
+        sourceLang: lang,
+      });
+
+      if (resp?.ok) {
+        isLiveAsrActive = true;
+        asrReady = true;
+        renderLiveAsrUI({ available: true, engine: 'whisper-cpp' });
+      } else {
+        $('asrStatusText').textContent = resp?.error || '启动失败';
+        if (resp?.code === 'ASR_NOT_INSTALLED') {
+          $('asrInstallHint').classList.remove('hidden');
+          $('asrInstallCmd').textContent = INSTALL_ASR_CMD;
+        }
+      }
+    } finally {
+      btn.disabled = false;
+      renderLiveAsrUI(null);
+    }
   });
 
   $('toggleBtn').addEventListener('click', async () => {

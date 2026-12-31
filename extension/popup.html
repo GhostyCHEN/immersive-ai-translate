@@ -46,6 +46,24 @@
       <button id="retranslateBtn" class="btn-icon hidden" title="重新扫描并翻译当前页面">↻</button>
     </section>
 
+    <!-- Live Video Voice Translation (Raw No-Subtitle Japanese/Foreign Videos) -->
+    <section class="card live-asr-card">
+      <div class="field-row">
+        <div>
+          <div class="live-asr-title">🎙 视频实时语音听译（无字幕生肉）</div>
+          <div class="live-asr-sub" id="asrStatusText">检测本地日语语音引擎…</div>
+        </div>
+        <button id="liveAsrBtn" class="btn-live-asr">开启听译</button>
+      </div>
+      <div id="asrInstallHint" class="asr-hint hidden">
+        <div class="asr-hint-desc">首次使用无字幕语音听译，需运行一次安装脚本（下载本地 Whisper 日语模型）：</div>
+        <div class="alert-cmd-row">
+          <code id="asrInstallCmd" class="alert-cmd">./install-asr-macos.sh</code>
+          <button id="copyAsrCmdBtn" class="btn-mini">复制</button>
+        </div>
+      </div>
+    </section>
+
     <!-- Display Mode -->
     <section class="card">
       <div class="row-label">显示模式</div>

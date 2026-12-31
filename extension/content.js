@@ -15,6 +15,7 @@
 (() => {
   if (window.__IAT_LOADED__) return;
   window.__IAT_LOADED__ = true;
+  const IS_TOP_FRAME = window === window.top;
 
   // -------------------------------------------------------------------------
   // State & Configuration
@@ -200,7 +201,9 @@
       el.classList?.contains('iat-toast') ||
       el.classList?.contains('iat-drawer') ||
       el.classList?.contains('iat-drawer-tab') ||
-      el.classList?.contains('iat-yt-caption')
+      el.classList?.contains('iat-yt-caption') ||
+      el.classList?.contains('iat-live-bar') ||
+      el.classList?.contains('iat-live-pill')
     ) {
       return true;
     }
@@ -2773,24 +2776,70 @@
 
   function syncDomVideoCaption() {
     const rule = getActiveVideoPlatformRule();
-    if (!rule) return;
-    const segs = document.querySelectorAll(rule.caption);
-    const raw = Array.from(segs)
-      .map((s) => (s.textContent || '').trim())
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    translateAndRenderVideoCaption(raw);
+    if (rule) {
+      const segs = document.querySelectorAll(rule.caption);
+      const raw = Array.from(segs)
+        .map((s) => (s.textContent || '').trim())
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (raw) {
+        translateAndRenderVideoCaption(raw);
+        return;
+      }
+    }
+
+    // Universal fallback heuristic for ANY video player (DPlayer, ArtPlayer, Video.js, Plyr, JWPlayer, anime/drama iframes)
+    const videos = document.querySelectorAll('video');
+    if (videos.length === 0) return;
+
+    const UNIVERSAL_CAPTION_SELECTOR = [
+      '.vjs-text-track-cue',
+      '.art-subtitle',
+      '.dplayer-subtitle',
+      '.jw-captions',
+      '.plyr__captions',
+      '[class*="subtitle" i]',
+      '[class*="caption" i]',
+      '[data-testid*="caption" i]',
+    ].join(',');
+
+    for (const video of videos) {
+      const container =
+        video.closest('[class*="player" i], [id*="player" i], [class*="video" i]') ||
+        video.parentElement?.parentElement ||
+        video.parentElement;
+      if (!container) continue;
+
+      const nodes = container.querySelectorAll(UNIVERSAL_CAPTION_SELECTOR);
+      const lines = [];
+      for (const el of nodes) {
+        if (el.closest('.iat-yt-caption, .iat-live-bar, .iat-drawer, .iat-popover, .iat-fab')) continue;
+        if (el.children.length > 4) continue;
+        const cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 220 && !lines.includes(txt)) {
+          lines.push(txt);
+        }
+      }
+      if (lines.length > 0) {
+        translateAndRenderVideoCaption(lines.join(' '), container);
+        return;
+      }
+    }
   }
+
+  const boundVideoElements = new WeakSet();
 
   function bindHtml5VideoTextTracks() {
     document.querySelectorAll('video').forEach((video) => {
       const tracks = video.textTracks;
       if (!tracks) return;
-      for (let i = 0; i < tracks.length; i++) {
-        const track = tracks[i];
-        if (boundTextTracks.has(track)) continue;
+
+      const attachTrack = (track) => {
+        if (!track || boundTextTracks.has(track)) return;
         boundTextTracks.add(track);
         const langAttr = String(track.language || '').toLowerCase();
         if (langAttr.startsWith('ja') && !videoDetectedLang) {
@@ -2814,6 +2863,15 @@
           if (langAttr.startsWith('ja')) videoDetectedLang = 'ja';
           translateAndRenderVideoCaption(cueText, video.parentElement);
         });
+      };
+
+      for (let i = 0; i < tracks.length; i++) {
+        attachTrack(tracks[i]);
+      }
+
+      if (!boundVideoElements.has(video)) {
+        boundVideoElements.add(video);
+        tracks.addEventListener?.('addtrack', (ev) => attachTrack(ev.track));
       }
     });
   }
@@ -2821,7 +2879,6 @@
   function setupVideoBilingualCaptions() {
     if (videoCaptionObserver) return;
 
-    const rule = getActiveVideoPlatformRule();
     bindHtml5VideoTextTracks();
 
     if (/(^|\.)youtube\.com$/i.test(window.location.hostname)) {
@@ -2836,8 +2893,8 @@
       if (videoCaptionDebounce) clearTimeout(videoCaptionDebounce);
       videoCaptionDebounce = setTimeout(() => {
         videoCaptionDebounce = null;
-        if (rule) syncDomVideoCaption();
-        else bindHtml5VideoTextTracks();
+        bindHtml5VideoTextTracks();
+        syncDomVideoCaption();
       }, 240);
     });
 
@@ -2847,6 +2904,93 @@
       characterData: true,
     });
   }
+
+  // -------------------------------------------------------------------------
+  // Live Audio Speech-to-Subtitle Bilingual Overlay (v2.0.0 — Raw No-Sub Videos)
+  // -------------------------------------------------------------------------
+
+  let liveBarEl = null;
+  let liveOrigEl = null;
+  let liveTransEl = null;
+  let livePillEl = null;
+  let liveFadeTimer = null;
+
+  function removeLiveAsrOverlay() {
+    if (liveFadeTimer) {
+      clearTimeout(liveFadeTimer);
+      liveFadeTimer = null;
+    }
+    if (liveBarEl) {
+      liveBarEl.remove();
+      liveBarEl = null;
+      liveOrigEl = null;
+      liveTransEl = null;
+    }
+    if (livePillEl) {
+      livePillEl.remove();
+      livePillEl = null;
+    }
+  }
+
+  function ensureLiveAsrOverlay(sourceLang = 'ja') {
+    const mountRoot = document.fullscreenElement || document.body;
+    if (!mountRoot) return;
+
+    if (!liveBarEl || !liveBarEl.isConnected || liveBarEl.parentElement !== mountRoot) {
+      if (liveBarEl) liveBarEl.remove();
+      liveBarEl = document.createElement('div');
+      liveBarEl.className = 'iat-live-bar iat-hidden';
+      liveBarEl.setAttribute('translate', 'no');
+
+      liveOrigEl = document.createElement('div');
+      liveOrigEl.className = 'iat-live-orig';
+      liveTransEl = document.createElement('div');
+      liveTransEl.className = 'iat-live-trans';
+
+      liveBarEl.appendChild(liveOrigEl);
+      liveBarEl.appendChild(liveTransEl);
+      mountRoot.appendChild(liveBarEl);
+    }
+
+    if (!livePillEl || !livePillEl.isConnected || livePillEl.parentElement !== mountRoot) {
+      if (livePillEl) livePillEl.remove();
+      livePillEl = document.createElement('div');
+      livePillEl.className = 'iat-live-pill';
+      livePillEl.setAttribute('translate', 'no');
+
+      const langName = sourceLang === 'ja' ? '日语' : sourceLang === 'ko' ? '韩语' : sourceLang === 'en' ? '英语' : '多语';
+      const label = document.createElement('span');
+      label.innerHTML = `<span class="iat-live-dot"></span> ${langName}实时听译中`;
+
+      const stopBtn = document.createElement('button');
+      stopBtn.className = 'iat-live-stop';
+      stopBtn.textContent = '停止';
+      stopBtn.onclick = () => sendMessage({ type: 'STOP_LIVE_ASR' });
+
+      livePillEl.appendChild(label);
+      livePillEl.appendChild(stopBtn);
+      mountRoot.appendChild(livePillEl);
+    }
+  }
+
+  function renderLiveAsrCaption(original, translated) {
+    ensureLiveAsrOverlay();
+    if (!liveBarEl || !liveOrigEl || !liveTransEl) return;
+    liveOrigEl.textContent = original || '';
+    liveTransEl.textContent = translated || '';
+    liveBarEl.classList.remove('iat-hidden');
+
+    if (liveFadeTimer) clearTimeout(liveFadeTimer);
+    liveFadeTimer = setTimeout(() => {
+      if (liveBarEl) liveBarEl.classList.add('iat-hidden');
+    }, 7500);
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    if (livePillEl) {
+      ensureLiveAsrOverlay();
+    }
+  });
 
   // -------------------------------------------------------------------------
   // Floating Action Button (FAB)
@@ -3017,6 +3161,35 @@
         break;
       }
 
+      case 'LIVE_ASR_STATE': {
+        if (IS_TOP_FRAME) {
+          if (msg.active) {
+            ensureLiveAsrOverlay(msg.sourceLang || 'ja');
+            showToast('🎙 已开启实时语音听译（视频播放后约 3 秒开始出双语字幕）');
+          } else {
+            removeLiveAsrOverlay();
+          }
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'LIVE_CAPTION_UPDATE': {
+        if (IS_TOP_FRAME) {
+          renderLiveAsrCaption(msg.original, msg.translated);
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'LIVE_ASR_ERROR': {
+        if (IS_TOP_FRAME) {
+          maybeShowErrorToast(msg.error || '实时语音听译失败', msg.code);
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
       case 'WORDBOOK_UPDATED': {
         if (Array.isArray(msg.wordbook)) {
           globalWordbook = msg.wordbook;
@@ -3056,16 +3229,19 @@
     if (resp?.ok && resp.settings) {
       settings = { ...settings, ...resp.settings };
     }
+    applyVisualAttributes();
+    setupVideoBilingualCaptions();
+
+    if (!IS_TOP_FRAME) return;
+
     loadPageVocabFromSession();
     const wbResp = await sendMessage({ type: 'GET_WORDBOOK' });
     if (wbResp?.ok && Array.isArray(wbResp.wordbook)) {
       globalWordbook = wbResp.wordbook;
     }
-    applyVisualAttributes();
     createFloatingButton();
     createVocabDrawer();
     scheduleVocabHighlight();
-    setupVideoBilingualCaptions();
 
     // Auto-translate if current domain is in user's autoDomains list and not blocked
     const host = window.location.hostname;

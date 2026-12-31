@@ -20,10 +20,10 @@
     - 划选英文单词/短语（或按住 `Option/Alt` 双击单词），结合所在原句生成**国际音标、语境精准释义、词根助记、常用搭配与双语例句**，内置**美音/英音朗读**；划选长句自动给出译文、核心生词拆解与句式亮点。
     - **阅读伴侣右侧浮动面板**：查过的生词自动记入右侧可折叠面板，支持 **「本页 / 生词本 / 🧠 复习」** 三视图切换、搜索过滤、星标永久收藏、**「🙈 遮挡自测」** 与 **艾宾浩斯 SM-2 间隔重复闪卡复习**，以及面板底部一键复制 Markdown / 导出 Anki CSV。
     - **原文生词高亮联动 + AI 一键挑词**：面板里的生词会在网页正文自动带淡黄虚线下划线高亮，点击词卡 `📍` 可直接滚动定位回原文；点 **「✨ AI 挑词」** 可先让本地 AI 精读全文生成导读总结并提炼 10 个核心难词。
-  - **多平台视频双语字幕（支持日语 / 英语 / 韩语）& 跨设备备份**：
-    - 支持 **YouTube、B站、Netflix、Niconico、Coursera、Vimeo 及通用 HTML5 `<track>` 视频** 实时叠加中文双语字幕（全屏模式可用）。
-    - **日语字幕专项增强**：自动识别假名并支持纯汉字短句（如「大丈夫」「了解」），内置影视/口语字幕组提示词并结合前两句上文补全日语省略主语；弹窗可手动指定字幕语言（自动 / 日语强化 / 英语 / 韩语）。
-    - 支持按网站自动匹配翻译风格（GitHub/MDN→技术、arXiv→学术、X/Reddit→口语），并支持将配置与生词本导出/恢复为 JSON 备份（轻松在 Mac 与 Windows 之间同步）。
+  - **全网任意视频实时双语字幕（带字幕 + 无字幕日语生肉全支持）**：
+    - **全网通配字幕翻译（含 iframe 穿透）**：支持 YouTube、B站、Netflix、Niconico、Coursera、Vimeo、DPlayer、ArtPlayer、Video.js、Plyr 及任意 HTML5 `<track>` 视频实时叠加中文字幕，支持全屏模式。
+    - **无字幕日语生肉「实时语音听译」**：通过 Chrome `tabCapture` + Offscreen VAD 切片捕获标签页视频音频 → 本地离线 `whisper.cpp` 日语语音识别 → `agy` 实时意译 → 视频底部实时叠加「日语原文 + 中文译文」双语字幕条（需运行一次 `./install-asr-macos.sh` 或 `.\install-asr-windows.ps1` 安装本地语音模型）。
+    - **日语字幕专项增强**：结合前两句上文补全日语省略主语，自动识别假名及纯汉字短句（如「大丈夫」「了解」），过滤 Whisper 静音幻觉词。
   - **自动优选极速模型**：支持自动从本机 `agy models` 中优选 `Helium / Hydrogen` 极速模型，大幅缩短翻页等待时间并节省额度。
   - **输入框三击空格中译英**：在 GitHub Issue、邮件、社交平台输入框里打完中文，1 秒内连按 3 次空格即可自动替换成地道英文。
   - **自定义术语表（Glossary）**：支持在弹窗配置固定译法（如 `Agent=智能体`），整站译文统一口径。
@@ -117,10 +117,12 @@ immersive-ai-translate/
 ├── package.json                    # 跨平台 npm start 入口（零外部依赖）
 ├── start.sh                        # macOS / Linux 一键启动脚本
 ├── install-native-host.sh          # macOS / Linux 注册插件内「一键启动服务」
+├── install-asr-macos.sh            # macOS 一键安装本地日语语音识别 (whisper.cpp + small 模型)
 ├── install-launchagent.sh          # macOS 后台开机自启安装脚本
 ├── start.bat                       # Windows 双击启动脚本 (CMD)
 ├── start.ps1                       # Windows PowerShell 启动脚本
 ├── install-native-host-windows.ps1 # Windows 注册插件内「一键启动服务」
+├── install-asr-windows.ps1         # Windows 一键安装本地日语语音识别
 ├── install-startup-windows.ps1     # Windows 静默无黑框开机自启安装脚本
 ├── uninstall-startup-windows.ps1   # Windows 自启卸载脚本
 ├── server/

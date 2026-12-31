@@ -9,6 +9,7 @@
 
 const NATIVE_HOST_NAME = 'com.antigravity.immersive_ai_translate';
 let autoStartPromise = null;
+let liveAsrTabId = null;
 
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:17865',
@@ -275,6 +276,88 @@ async function fetchJsonWithAutoStart(baseUrl, pathname, options, timeoutMs = 95
   }
 }
 
+async function ensureOffscreenDocument() {
+  const existing = await chrome.runtime.getContexts({
+    contextTypes: ['OFFSCREEN_DOCUMENT'],
+    documentUrls: [chrome.runtime.getURL('offscreen.html')],
+  });
+  if (existing.length > 0) return;
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
+    justification: 'Capture browser tab video audio for real-time Japanese speech recognition and bilingual subtitle translation.',
+  });
+}
+
+async function startLiveAsrForTab(tabId, sourceLangOverride) {
+  const settings = await getSettings();
+  const baseUrl = normalizeServerUrl(settings.serverUrl);
+
+  // Verify server & ASR readiness (auto-starting local server via Native Host if needed)
+  const health = await fetchJsonWithAutoStart(baseUrl, '/health', { method: 'GET' }, 10000);
+  if (!health?.asr?.available) {
+    const err = new Error(
+      health?.asr?.reason === 'MISSING_MODEL'
+        ? '检测到 whisper-cli，但缺少日语语音模型，请运行安装脚本下载模型。'
+        : '尚未安装本地日语语音识别引擎（whisper-cpp），请先运行安装脚本。'
+    );
+    err.code = 'ASR_NOT_INSTALLED';
+    throw err;
+  }
+
+  await ensureOffscreenDocument();
+  const streamId = await new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+      if (chrome.runtime.lastError || !id) {
+        return reject(new Error(chrome.runtime.lastError?.message || '无法获取当前标签页音频流权限'));
+      }
+      resolve(id);
+    });
+  });
+
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const lang = sourceLangOverride || (settings.subtitleSourceLang === 'auto' ? 'ja' : settings.subtitleSourceLang) || 'ja';
+
+  const startResp = await chrome.runtime.sendMessage({
+    type: 'OFFSCREEN_START_CAPTURE',
+    streamId,
+    tabId,
+    sourceLang: lang,
+    serverUrl: baseUrl,
+    model: settings.model,
+    effort: settings.effort,
+    contextTitle: tab?.title || '',
+    glossary: settings.glossary || '',
+  });
+
+  if (!startResp?.ok) {
+    throw new Error(startResp?.error || '音频捕获启动失败');
+  }
+
+  liveAsrTabId = tabId;
+  chrome.tabs.sendMessage(tabId, { type: 'LIVE_ASR_STATE', active: true, sourceLang: lang }).catch(() => {});
+  chrome.action.setBadgeText({ tabId, text: '🎙' }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ tabId, color: '#ef4444' }).catch(() => {});
+  return { ok: true, active: true, tabId, sourceLang: lang };
+}
+
+async function stopLiveAsr() {
+  const prevTabId = liveAsrTabId;
+  liveAsrTabId = null;
+  await chrome.runtime.sendMessage({ type: 'OFFSCREEN_STOP_CAPTURE' }).catch(() => {});
+  if (prevTabId) {
+    chrome.tabs.sendMessage(prevTabId, { type: 'LIVE_ASR_STATE', active: false }).catch(() => {});
+    chrome.action.setBadgeText({ tabId: prevTabId, text: '' }).catch(() => {});
+  }
+  return { ok: true, active: false };
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === liveAsrTabId) {
+    stopLiveAsr().catch(() => {});
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Lifecycle & Context Menus
 // ---------------------------------------------------------------------------
@@ -494,6 +577,55 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await chrome.storage.local.set({ wordbook: [] });
         broadcastWordbook([]);
         return { ok: true, wordbook: [] };
+      }
+
+      case 'START_LIVE_ASR': {
+        const targetTabId = msg.tabId || sender.tab?.id;
+        if (!targetTabId) return { ok: false, error: '未找到目标标签页' };
+        return await startLiveAsrForTab(targetTabId, msg.sourceLang);
+      }
+
+      case 'STOP_LIVE_ASR': {
+        return await stopLiveAsr();
+      }
+
+      case 'GET_LIVE_ASR_STATE': {
+        return { ok: true, active: Boolean(liveAsrTabId), tabId: liveAsrTabId };
+      }
+
+      case 'OFFSCREEN_CAPTION_RESULT': {
+        if (msg.tabId) {
+          chrome.tabs
+            .sendMessage(msg.tabId, {
+              type: 'LIVE_CAPTION_UPDATE',
+              original: msg.original,
+              translated: msg.translated,
+              durationMs: msg.durationMs || 0,
+            })
+            .catch(() => {});
+        }
+        return { ok: true };
+      }
+
+      case 'OFFSCREEN_CAPTURE_ERROR': {
+        if (msg.tabId) {
+          chrome.tabs
+            .sendMessage(msg.tabId, {
+              type: 'LIVE_ASR_ERROR',
+              code: msg.code,
+              error: msg.error,
+            })
+            .catch(() => {});
+        }
+        if (msg.code === 'ASR_NOT_INSTALLED') {
+          await stopLiveAsr();
+        }
+        return { ok: true };
+      }
+
+      case 'OFFSCREEN_CAPTURE_STOPPED': {
+        await stopLiveAsr();
+        return { ok: true };
       }
 
       case 'CLEAR_CACHE': {
