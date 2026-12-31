@@ -566,6 +566,13 @@ function invokeCli({ fullPrompt, model, effort }) {
 
       if (code !== 0) {
         const msg = (stderr || stdout || `CLI exited with code ${code}`).trim();
+        if (/not currently available in your location|unsupported location|not eligible for antigravity/i.test(msg)) {
+          const err = new Error(
+            '当前代理节点地区不支持 Antigravity（常见如香港节点），请将代理切换至美国 / 日本 / 新加坡 / 台湾节点后重试。'
+          );
+          err.code = 'REGION_UNSUPPORTED';
+          return reject(err);
+        }
         if (/EOF|connection reset|i\/o timeout|loadCodeAssist/i.test(msg)) {
           const err = new Error(
             '连接 Google 服务中断 (EOF)，请确认代理软件已开启系统代理 / TUN 模式，或在终端设置 HTTPS_PROXY。'
