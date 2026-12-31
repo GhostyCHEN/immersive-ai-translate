@@ -7,6 +7,9 @@
 const IS_WIN = /Win/i.test(navigator.platform || navigator.userAgent);
 const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 const START_CMD = IS_WIN ? 'start.bat' : './start.sh';
+const INSTALL_NATIVE_CMD = IS_WIN
+  ? 'powershell -ExecutionPolicy Bypass -File .\\install-native-host-windows.ps1'
+  : './install-native-host.sh';
 
 let settings = null;
 let currentTab = null;
@@ -132,14 +135,17 @@ async function checkHealth(refresh = false) {
 
   const resp = await bgMessage({ type: 'CHECK_HEALTH', refresh });
 
+  const oneClickBtn = $('oneClickStartBtn');
+  const stopServerBtn = $('stopServerBtn');
+
   if (!resp.ok || !resp.health) {
     pill.className = 'status-pill status-err';
     statusText.textContent = '服务未启动';
     alertBanner.classList.remove('hidden', 'alert-warn');
+    oneClickBtn.classList.remove('hidden');
+    stopServerBtn.classList.add('hidden');
     $('alertTitle').textContent = '本地翻译服务未运行';
-    $('alertDesc').textContent = IS_WIN
-      ? '免 API Key 翻译需要先在项目目录双击 start.bat 或在终端运行：'
-      : '免 API Key 翻译需要先在项目目录终端启动本地 agy 桥接服务：';
+    $('alertDesc').textContent = '点击下方按钮直接拉起本地服务，或手动在项目目录运行：';
     $('alertCmd').textContent = START_CMD;
     return;
   }
@@ -147,6 +153,8 @@ async function checkHealth(refresh = false) {
   const h = resp.health;
   $('cacheCount').textContent = String(h.cacheSize ?? 0);
   populateModels(h.models || []);
+  oneClickBtn.classList.add('hidden');
+  stopServerBtn.classList.remove('hidden');
 
   if (!h.ok) {
     pill.className = 'status-pill status-err';
@@ -206,6 +214,44 @@ async function init() {
 
   $('statusPill').addEventListener('click', () => checkHealth(true));
   $('recheckBtn').addEventListener('click', () => checkHealth(true));
+
+  $('oneClickStartBtn').addEventListener('click', async () => {
+    const btn = $('oneClickStartBtn');
+    btn.disabled = true;
+    btn.textContent = '正在后台启动服务…';
+    const resp = await bgMessage({ type: 'START_LOCAL_SERVER' });
+    btn.disabled = false;
+    btn.textContent = '一键启动本地服务';
+
+    if (resp?.ok) {
+      await checkHealth(true);
+      return;
+    }
+
+    if (resp?.code === 'NATIVE_HOST_NOT_INSTALLED') {
+      $('alertTitle').textContent = '需先完成一次性「一键启动」授权注册';
+      $('alertDesc').textContent = '在项目目录执行一次下面命令（之后即可永久一键启动，或直接免开终端）：';
+      $('alertCmd').textContent = INSTALL_NATIVE_CMD;
+      return;
+    }
+
+    $('alertTitle').textContent = '自动启动失败';
+    $('alertDesc').textContent = resp?.error || '请尝试手动在终端启动本地服务：';
+    $('alertCmd').textContent = START_CMD;
+  });
+
+  $('stopServerBtn').addEventListener('click', async () => {
+    const out = $('testOutput');
+    out.classList.remove('hidden');
+    out.textContent = '正在停止本地服务…';
+    const resp = await bgMessage({ type: 'STOP_LOCAL_SERVER' });
+    if (resp?.ok) {
+      out.textContent = '已发送停止指令。';
+      setTimeout(() => checkHealth(true), 400);
+    } else {
+      out.textContent = `停止失败：${resp?.error || '请先运行 install-native-host 注册本地启动器'}`;
+    }
+  });
 
   $('copyCmdBtn').addEventListener('click', async () => {
     const cmd = $('alertCmd').textContent || START_CMD;

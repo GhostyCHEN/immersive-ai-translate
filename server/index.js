@@ -1017,6 +1017,12 @@ async function handleRequest(req, res) {
       return sendJson(res, 200, { ok: true, cacheSize: cache.size });
     }
 
+    if (req.method === 'POST' && pathname === '/shutdown') {
+      sendJson(res, 200, { ok: true, shuttingDown: true });
+      setTimeout(() => shutdown(), 100).unref();
+      return;
+    }
+
     sendJson(res, 404, { error: 'Not found' });
   } catch (err) {
     const status =

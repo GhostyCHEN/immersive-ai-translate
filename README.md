@@ -9,7 +9,7 @@
 - **跨平台支持（macOS & Windows）**：
   - 自动定位本机 `agy` / `agy.exe`（并支持 `gemini` CLI 回退）。
   - 自动继承系统代理（macOS 读取 `scutil --proxy`，Windows 读取系统 Internet Settings 注册表代理），代理软件开着系统代理即可直连，无需每次手动配 `HTTPS_PROXY`。
-  - 提供一键启动与后台开机自启脚本（macOS LaunchAgent / Windows 静默无黑框自启）。
+  - 支持 Chrome **Native Messaging 插件内「一键启动本地服务」**（并支持按快捷键翻译时自动后台唤醒），以及可选的开机常驻脚本。
 - **沉浸式双语体验**：
   - **双语对照 / 仅看译文** 无缝切换（不破坏原网页 DOM 结构与点击事件）。
   - **4 套译文视觉样式**：左竖线、简洁无框、柔光底纹、虚线下划线，自动适配深浅色网页。
@@ -37,12 +37,13 @@
    git clone https://github.com/GhostyCHEN/immersive-ai-translate.git
    cd immersive-ai-translate
    ```
-2. **启动本地翻译服务**（默认监听 `http://127.0.0.1:17865`）：
-   - 临时使用：`./start.sh`（或 `npm start`）
-   - 后台开机自启（无需每次开终端）：
-     ```bash
-     ./install-launchagent.sh
-     ```
+2. **注册插件内「一键启动服务」（强烈推荐，只需执行一次）**：
+   ```bash
+   ./install-native-host.sh
+   ```
+   注册后回到 Chrome 刷新一下插件，以后直接在插件弹窗点 **「一键启动本地服务」**（或直接按 `Option + T` 翻译时自动唤醒），无需再手动开终端！
+   - 手动临时启动：`./start.sh`（或 `npm start`）
+   - 开机自动常驻后台：`./install-launchagent.sh`
 3. **加载浏览器插件**（见下方「在 Chrome / Edge 中安装插件」）。
 
 ---
@@ -54,13 +55,17 @@
    git clone https://github.com/GhostyCHEN/immersive-ai-translate.git
    cd immersive-ai-translate
    ```
-2. **启动本地翻译服务**（默认监听 `http://127.0.0.1:17865`）：
-   - 临时使用：直接双击目录里的 **`start.bat`**（或在 PowerShell 运行 `.\start.ps1` / `npm start`），看到控制台输出 **`[就绪] 已通过本地 agy 授权`** 即表示成功。
-   - 后台静默开机自启（无黑框窗口常驻）：
+2. **注册插件内「一键启动服务」（强烈推荐，只需执行一次）**：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install-native-host-windows.ps1
+   ```
+   注册后在 Chrome / Edge 刷新一下插件，以后直接在插件弹窗点 **「一键启动本地服务」**（或直接按 `Alt + T` 自动后台唤醒），无需手动开窗口！
+   - 手动临时启动：直接双击目录里的 **`start.bat`**（或在 PowerShell 运行 `.\start.ps1` / `npm start`）
+   - 开机静默常驻后台（无黑框窗口）：
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\install-startup-windows.ps1
      ```
-   - 如需取消自启并停止后台服务：
+   - 取消开机自启并停止后台服务：
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\uninstall-startup-windows.ps1
      ```
@@ -100,13 +105,18 @@
 immersive-ai-translate/
 ├── package.json                    # 跨平台 npm start 入口（零外部依赖）
 ├── start.sh                        # macOS / Linux 一键启动脚本
+├── install-native-host.sh          # macOS / Linux 注册插件内「一键启动服务」
 ├── install-launchagent.sh          # macOS 后台开机自启安装脚本
 ├── start.bat                       # Windows 双击启动脚本 (CMD)
 ├── start.ps1                       # Windows PowerShell 启动脚本
+├── install-native-host-windows.ps1 # Windows 注册插件内「一键启动服务」
 ├── install-startup-windows.ps1     # Windows 静默无黑框开机自启安装脚本
 ├── uninstall-startup-windows.ps1   # Windows 自启卸载脚本
 ├── server/
-│   └── index.js                    # 零依赖本地桥接服务（跨平台 CLI 定位 + 系统代理自动继承 + LRU 缓存）
+│   ├── index.js                    # 零依赖本地桥接服务（跨平台 CLI 定位 + 系统代理自动继承 + LRU 缓存）
+│   ├── native-host.js              # Chrome Native Messaging 宿主（支持插件内一键启停服务）
+│   ├── native-host.sh              # macOS / Linux Native Host 启动器
+│   └── native-host.bat             # Windows Native Host 启动器
 └── extension/
     ├── manifest.json               # Chrome Manifest V3 清单
     ├── background.js               # Service Worker 请求代理、快捷键与右键菜单

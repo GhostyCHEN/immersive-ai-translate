@@ -25,8 +25,11 @@
 
     <!-- Offline / Auth Alert Banner -->
     <section id="alertBanner" class="alert hidden">
-      <div class="alert-title" id="alertTitle">本地翻译服务未运行</div>
-      <p class="alert-desc" id="alertDesc">请在终端运行以下命令启动本地桥接服务：</p>
+      <div class="alert-header-row">
+        <div class="alert-title" id="alertTitle">本地翻译服务未运行</div>
+      </div>
+      <p class="alert-desc" id="alertDesc">点击下方按钮可直接后台拉起本地 agy 翻译服务：</p>
+      <button id="oneClickStartBtn" class="btn-start-local">一键启动本地服务</button>
       <div class="alert-cmd-row">
         <code id="alertCmd" class="alert-cmd">./start.sh</code>
         <button id="copyCmdBtn" class="btn-mini">复制</button>
@@ -129,6 +132,7 @@
         <div class="footer-tools mt-10">
           <button id="testTranslateBtn" class="btn-outline">测试翻译</button>
           <button id="clearCacheBtn" class="btn-outline">清空缓存 (<span id="cacheCount">0</span>)</button>
+          <button id="stopServerBtn" class="btn-outline btn-outline-danger hidden">停止服务</button>
         </div>
         <p id="testOutput" class="test-output hidden"></p>
       </div>

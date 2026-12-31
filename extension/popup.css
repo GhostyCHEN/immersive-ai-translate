@@ -167,6 +167,30 @@ body {
   margin-bottom: 7px;
 }
 
+.btn-start-local {
+  width: 100%;
+  height: 32px;
+  margin-bottom: 7px;
+  border: none;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #10b981, #059669);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 0.14s ease, transform 0.1s ease;
+  box-shadow: 0 2px 8px rgba(16, 185, 129, 0.28);
+}
+
+.btn-start-local:hover {
+  filter: brightness(1.06);
+}
+
+.btn-start-local:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
 .alert-cmd-row {
   display: flex;
   align-items: center;
@@ -463,6 +487,11 @@ body {
 .btn-outline:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.btn-outline-danger:hover {
+  border-color: var(--red);
+  color: var(--red);
 }
 
 /* Advanced */

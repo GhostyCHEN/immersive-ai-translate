@@ -7,6 +7,9 @@
 
 'use strict';
 
+const NATIVE_HOST_NAME = 'com.antigravity.immersive_ai_translate';
+let autoStartPromise = null;
+
 const DEFAULT_SETTINGS = {
   serverUrl: 'http://127.0.0.1:17865',
   displayMode: 'bilingual', // 'bilingual' | 'translationOnly'
@@ -83,6 +86,61 @@ async function fetchJson(url, options = {}, timeoutMs = 95000) {
   }
 }
 
+function sendNativeHost(payload) {
+  return new Promise((resolve, reject) => {
+    if (!chrome.runtime.sendNativeMessage) {
+      const err = new Error('当前浏览器不支持 Native Messaging 一键启动。');
+      err.code = 'NATIVE_HOST_UNSUPPORTED';
+      return reject(err);
+    }
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload, (resp) => {
+        if (chrome.runtime.lastError) {
+          const msg = chrome.runtime.lastError.message || 'Native host error';
+          const err = new Error(msg);
+          if (/not found|forbidden|exited/i.test(msg)) {
+            err.code = 'NATIVE_HOST_NOT_INSTALLED';
+          } else {
+            err.code = 'NATIVE_HOST_ERROR';
+          }
+          return reject(err);
+        }
+        resolve(resp || { ok: false, error: 'Native host 未返回响应' });
+      });
+    } catch (err) {
+      err.code = 'NATIVE_HOST_ERROR';
+      reject(err);
+    }
+  });
+}
+
+async function startLocalServer(serverUrl) {
+  if (autoStartPromise) return autoStartPromise;
+  autoStartPromise = sendNativeHost({ action: 'start', serverUrl })
+    .finally(() => {
+      autoStartPromise = null;
+    });
+  return autoStartPromise;
+}
+
+async function fetchJsonWithAutoStart(baseUrl, pathname, options, timeoutMs = 95000) {
+  try {
+    return await fetchJson(`${baseUrl}${pathname}`, options, timeoutMs);
+  } catch (err) {
+    if (err.code !== 'SERVER_UNREACHABLE') throw err;
+    // Try silently starting local server via Native Messaging once
+    try {
+      const started = await startLocalServer(baseUrl);
+      if (started?.ok) {
+        return await fetchJson(`${baseUrl}${pathname}`, options, timeoutMs);
+      }
+    } catch {
+      // Native host not installed or failed -> surface original SERVER_UNREACHABLE
+    }
+    throw err;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle & Context Menus
 // ---------------------------------------------------------------------------
@@ -149,10 +207,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true, health: data };
       }
 
+      case 'START_LOCAL_SERVER': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(msg.serverUrl || settings.serverUrl);
+        const resp = await startLocalServer(baseUrl);
+        return resp;
+      }
+
+      case 'STOP_LOCAL_SERVER': {
+        const settings = await getSettings();
+        const baseUrl = normalizeServerUrl(msg.serverUrl || settings.serverUrl);
+        const resp = await sendNativeHost({ action: 'stop', serverUrl: baseUrl });
+        return resp;
+      }
+
       case 'TRANSLATE_BATCH': {
         const settings = await getSettings();
         const baseUrl = normalizeServerUrl(settings.serverUrl);
-        const data = await fetchJson(`${baseUrl}/translate`, {
+        const data = await fetchJsonWithAutoStart(baseUrl, '/translate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -170,7 +242,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'TRANSLATE_SINGLE': {
         const settings = await getSettings();
         const baseUrl = normalizeServerUrl(settings.serverUrl);
-        const data = await fetchJson(`${baseUrl}/translate/single`, {
+        const data = await fetchJsonWithAutoStart(baseUrl, '/translate/single', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
