@@ -58,6 +58,7 @@
     effort: 'low',
     showFloatingButton: true,
     showVocabDrawer: true,
+    highlightVocab: true,
     hoverTranslate: true,
     selectionTranslate: true,
     studyMode: true,
@@ -1486,7 +1487,182 @@
   let drawerAllTabBtn = null;
   let drawerQuizBtn = null;
   let drawerResetQuizBtn = null;
+  let drawerHighlightBtn = null;
   let drawerSearchInput = null;
+  const jumpCursorMap = new Map();
+
+  // -------------------------------------------------------------------------
+  // In-Page Vocabulary Highlighter & Jump-to-Context (v1.5.0)
+  // -------------------------------------------------------------------------
+
+  function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function clearVocabHighlights() {
+    document.querySelectorAll('mark.iat-vocab-hl').forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+      parent.normalize();
+    });
+  }
+
+  function getCombinedVocabMap() {
+    const map = new Map();
+    for (const it of globalWordbook) {
+      const k = wordKey(it.word);
+      if (k && k.length >= 2 && k.length <= 42 && /^[a-z0-9\s'-]+$/i.test(k)) {
+        map.set(k, it);
+      }
+    }
+    for (const it of pageVocab) {
+      const k = wordKey(it.word);
+      if (k && k.length >= 2 && k.length <= 42 && /^[a-z0-9\s'-]+$/i.test(k)) {
+        map.set(k, it);
+      }
+    }
+    return map;
+  }
+
+  let highlightTimer = null;
+  function scheduleVocabHighlight() {
+    if (highlightTimer) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      applyVocabHighlights();
+    }, 180);
+  }
+
+  function applyVocabHighlights() {
+    clearVocabHighlights();
+    if (settings.highlightVocab === false || isDomainBlocked() || !document.body) return;
+
+    const vocabMap = getCombinedVocabMap();
+    if (vocabMap.size === 0) return;
+
+    const words = Array.from(vocabMap.keys())
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 120);
+    const re = new RegExp(`\\b(${words.map(escapeRegExp).join('|')})\\b`, 'gi');
+
+    const skipTags = new Set([
+      'SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'KBD', 'SAMP', 'VAR',
+      'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON', 'SVG', 'MATH', 'MARK',
+    ]);
+
+    const textNodes = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || node.nodeValue.trim().length < 2) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        if (skipTags.has(p.tagName) || p.isContentEditable) return NodeFilter.FILTER_REJECT;
+        if (p.closest('.iat-trans, .iat-drawer, .iat-drawer-tab, .iat-popover, .iat-fab, .iat-toast, .iat-vocab-hl')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    let n;
+    while ((n = walker.nextNode())) {
+      textNodes.push(n);
+    }
+
+    let totalMarks = 0;
+    const MAX_MARKS = 260;
+
+    for (const textNode of textNodes) {
+      if (totalMarks >= MAX_MARKS) break;
+      const text = textNode.nodeValue;
+      re.lastIndex = 0;
+      if (!re.test(text)) continue;
+
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let lastIdx = 0;
+      let match;
+
+      while ((match = re.exec(text)) !== null && totalMarks < MAX_MARKS) {
+        if (match.index > lastIdx) {
+          frag.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+        }
+        const matchedText = match[0];
+        const key = matchedText.toLowerCase();
+        const meta = vocabMap.get(key);
+
+        const mark = document.createElement('mark');
+        mark.className = 'iat-vocab-hl';
+        mark.dataset.iatWord = key;
+        mark.textContent = matchedText;
+        mark.title = meta
+          ? `${meta.word}${meta.phonetic ? ` ${meta.phonetic}` : ''} — ${meta.meaning || ''}`
+          : matchedText;
+        mark.onclick = (e) => {
+          if (e.altKey) return;
+          e.stopPropagation();
+          speakEnglish(matchedText, 'en-US');
+          if (settings.showVocabDrawer !== false) {
+            setDrawerOpen(true, true);
+            focusDrawerWord(key);
+          }
+        };
+
+        frag.appendChild(mark);
+        lastIdx = re.lastIndex;
+        totalMarks += 1;
+      }
+
+      if (lastIdx > 0) {
+        if (lastIdx < text.length) {
+          frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+        }
+        textNode.parentNode?.replaceChild(frag, textNode);
+      }
+    }
+  }
+
+  function focusDrawerWord(key) {
+    if (!drawerListEl) return;
+    let card = drawerListEl.querySelector(`.iat-vcard[data-iat-word="${CSS.escape(key)}"]`);
+    if (!card) {
+      drawerTab = drawerTab === 'page' ? 'all' : 'page';
+      renderVocabDrawer();
+      card = drawerListEl.querySelector(`.iat-vcard[data-iat-word="${CSS.escape(key)}"]`);
+    }
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      card.classList.remove('iat-vcard-flash');
+      void card.offsetWidth;
+      card.classList.add('iat-vcard-flash');
+    }
+  }
+
+  function jumpToWordInPage(word) {
+    const key = wordKey(word);
+    let marks = Array.from(document.querySelectorAll(`mark.iat-vocab-hl[data-iat-word="${CSS.escape(key)}"]`));
+    if (marks.length === 0 && settings.highlightVocab !== false) {
+      applyVocabHighlights();
+      marks = Array.from(document.querySelectorAll(`mark.iat-vocab-hl[data-iat-word="${CSS.escape(key)}"]`));
+    }
+    if (marks.length === 0) {
+      showToast(`当前页面正文中未找到「${word}」`);
+      return;
+    }
+    const prevIdx = jumpCursorMap.get(key) ?? -1;
+    const nextIdx = (prevIdx + 1) % marks.length;
+    jumpCursorMap.set(key, nextIdx);
+
+    const target = marks[nextIdx];
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target.classList.remove('iat-vocab-spotlight');
+    void target.offsetWidth;
+    target.classList.add('iat-vocab-spotlight');
+    if (marks.length > 1) {
+      showToast(`定位「${word}」(${nextIdx + 1}/${marks.length})`);
+    }
+  }
 
   function loadPageVocabFromSession() {
     try {
@@ -1540,6 +1716,7 @@
       setDrawerOpen(true, false);
     }
     renderVocabDrawer();
+    scheduleVocabHighlight();
     pulseDrawerTab();
   }
 
@@ -1593,6 +1770,9 @@
     if (drawerResetQuizBtn) {
       drawerResetQuizBtn.classList.toggle('iat-hidden', !quizMode || revealedKeys.size === 0);
     }
+    if (drawerHighlightBtn) {
+      drawerHighlightBtn.classList.toggle('iat-active', settings.highlightVocab !== false);
+    }
 
     const sourceList = drawerTab === 'page' ? pageVocab : globalWordbook;
     const q = drawerSearch.trim().toLowerCase();
@@ -1628,6 +1808,7 @@
 
       const card = document.createElement('div');
       card.className = `iat-vcard${masked ? ' iat-vcard-masked' : ''}`;
+      card.dataset.iatWord = k;
 
       // Top row: word + phonetic + action buttons
       const top = document.createElement('div');
@@ -1713,8 +1894,15 @@
         }
       };
 
+      const locBtn = document.createElement('button');
+      locBtn.className = 'iat-vcard-icon-btn';
+      locBtn.textContent = '📍';
+      locBtn.title = '在当前网页正文中定位';
+      locBtn.onclick = () => jumpToWordInPage(item.word);
+
       btns.appendChild(usBtn);
       btns.appendChild(ukBtn);
+      btns.appendChild(locBtn);
       btns.appendChild(starBtn);
       btns.appendChild(delBtn);
 
@@ -1821,12 +2009,28 @@
       renderVocabDrawer();
     };
 
+    drawerHighlightBtn = document.createElement('button');
+    drawerHighlightBtn.className = 'iat-drawer-chip-btn';
+    drawerHighlightBtn.textContent = '🖍';
+    drawerHighlightBtn.title = '开关网页正文生词高亮';
+    drawerHighlightBtn.onclick = async () => {
+      const next = settings.highlightVocab === false;
+      const resp = await sendMessage({ type: 'SAVE_SETTINGS', settings: { highlightVocab: next } });
+      if (resp?.ok) {
+        settings = resp.settings;
+        renderVocabDrawer();
+        applyVocabHighlights();
+        showToast(next ? '已开启正文生词高亮' : '已关闭正文生词高亮');
+      }
+    };
+
     const collapseBtn = document.createElement('button');
     collapseBtn.className = 'iat-drawer-close-btn';
     collapseBtn.textContent = '✕';
     collapseBtn.title = '收起侧边面板';
     collapseBtn.onclick = () => setDrawerOpen(false, true);
 
+    headerBtns.appendChild(drawerHighlightBtn);
     headerBtns.appendChild(drawerQuizBtn);
     headerBtns.appendChild(drawerResetQuizBtn);
     headerBtns.appendChild(collapseBtn);
@@ -2157,6 +2361,7 @@
         if (Array.isArray(msg.wordbook)) {
           globalWordbook = msg.wordbook;
           renderVocabDrawer();
+          scheduleVocabHighlight();
         }
         sendResponse({ ok: true });
         break;
@@ -2199,6 +2404,7 @@
     applyVisualAttributes();
     createFloatingButton();
     createVocabDrawer();
+    scheduleVocabHighlight();
 
     // Auto-translate if current domain is in user's autoDomains list and not blocked
     const host = window.location.hostname;

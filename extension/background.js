@@ -19,6 +19,7 @@ const DEFAULT_SETTINGS = {
   effort: 'low',            // 'low' | 'medium' | 'high'
   showFloatingButton: true,
   showVocabDrawer: true,
+  highlightVocab: true,
   hoverTranslate: true,
   selectionTranslate: true,
   studyMode: true,
