@@ -57,6 +57,7 @@
     model: 'auto-fast',
     effort: 'low',
     showFloatingButton: true,
+    showVocabDrawer: true,
     hoverTranslate: true,
     selectionTranslate: true,
     studyMode: true,
@@ -193,7 +194,9 @@
       el.classList?.contains('iat-fab') ||
       el.classList?.contains('iat-popover') ||
       el.classList?.contains('iat-sel-trigger') ||
-      el.classList?.contains('iat-toast')
+      el.classList?.contains('iat-toast') ||
+      el.classList?.contains('iat-drawer') ||
+      el.classList?.contains('iat-drawer-tab')
     ) {
       return true;
     }
@@ -1026,7 +1029,9 @@
 
   function positionPopover(pop, x, y) {
     const popRect = pop.getBoundingClientRect();
-    const left = Math.min(Math.max(12, x), window.innerWidth - popRect.width - 12);
+    const rightGutter = drawerOpen ? 352 : 12;
+    const maxLeft = Math.max(12, window.innerWidth - popRect.width - rightGutter);
+    const left = Math.min(Math.max(12, x), maxLeft);
     const top =
       y + popRect.height + 16 > window.innerHeight
         ? Math.max(12, y - popRect.height - 16)
@@ -1054,6 +1059,27 @@
     };
 
     if (card.mode === 'word') {
+      const firstEx = card.examples?.[0] || {};
+      const autoEntry = {
+        word: card.word,
+        phonetic: card.phonetic || '',
+        pos: card.pos || '',
+        meaning: card.contextMeaning || card.commonMeanings?.[0] || '',
+        memoryTip: card.memoryTip || '',
+        exampleEn: firstEx.en || '',
+        exampleZh: firstEx.zh || '',
+        contextSentence,
+        sourceTitle: document.title || '',
+        sourceUrl: window.location.href,
+      };
+      // Automatically record every looked-up word/phrase into the side vocabulary panel!
+      recordPageVocab(autoEntry, { autoOpen: true });
+
+      if (isWordStarred(card.word)) {
+        saveBtn.textContent = '★ 已收藏';
+        saveBtn.classList.add('iat-saved');
+      }
+
       const head = document.createElement('div');
       head.className = 'iat-study-head';
 
@@ -1157,20 +1183,7 @@
         body.appendChild(exWrap);
       }
 
-      const firstEx = card.examples?.[0] || {};
-      saveBtn.onclick = () =>
-        markSaved({
-          word: card.word,
-          phonetic: card.phonetic,
-          pos: card.pos,
-          meaning: card.contextMeaning || card.commonMeanings?.[0] || '',
-          memoryTip: card.memoryTip || '',
-          exampleEn: firstEx.en || '',
-          exampleZh: firstEx.zh || '',
-          contextSentence,
-          sourceTitle: document.title || '',
-          sourceUrl: window.location.href,
-        });
+      saveBtn.onclick = () => markSaved(autoEntry);
 
       copyBtn.style.display = 'inline-block';
       copyBtn.onclick = async () => {
@@ -1243,18 +1256,17 @@
         miniSave.textContent = '☆';
         miniSave.title = `收藏「${v.word}」到生词本`;
         miniSave.onclick = async () => {
-          const res = await sendMessage({
-            type: 'SAVE_WORD',
-            entry: {
-              word: v.word,
-              phonetic: v.phonetic || '',
-              pos: '',
-              meaning: v.meaning || '',
-              contextSentence: card.word,
-              sourceTitle: document.title || '',
-              sourceUrl: window.location.href,
-            },
-          });
+          const vEntry = {
+            word: v.word,
+            phonetic: v.phonetic || '',
+            pos: '',
+            meaning: v.meaning || '',
+            contextSentence: card.word,
+            sourceTitle: document.title || '',
+            sourceUrl: window.location.href,
+          };
+          recordPageVocab(vEntry, { autoOpen: false });
+          const res = await sendMessage({ type: 'SAVE_WORD', entry: vEntry });
           if (res?.ok) {
             miniSave.textContent = '★';
             showToast(`已收藏「${v.word}」`);
@@ -1398,7 +1410,7 @@
   }
 
   document.addEventListener('mouseup', (e) => {
-    if (e.target.closest?.('.iat-popover, .iat-sel-trigger, .iat-fab')) return;
+    if (e.target.closest?.('.iat-popover, .iat-sel-trigger, .iat-fab, .iat-drawer, .iat-drawer-tab')) return;
     if (selPopoverEl) {
       removeSelectionUI();
     }
@@ -1451,6 +1463,425 @@
     if (e.target.closest?.('.iat-popover, .iat-sel-trigger')) return;
     removeSelectionUI();
   });
+
+  // -------------------------------------------------------------------------
+  // Floating Reading Vocabulary Side Panel (Auto-Record + Quiz Self-Test)
+  // -------------------------------------------------------------------------
+
+  const PAGE_VOCAB_STORAGE_KEY = `iat_page_vocab:${window.location.pathname}`;
+  let pageVocab = [];
+  let globalWordbook = [];
+  let drawerOpen = false;
+  let userCollapsedDrawer = false;
+  let drawerTab = 'page'; // 'page' | 'all'
+  let quizMode = false;
+  let revealedKeys = new Set();
+  let drawerSearch = '';
+
+  let drawerTabBtn = null;
+  let drawerTabCountEl = null;
+  let drawerEl = null;
+  let drawerListEl = null;
+  let drawerPageTabBtn = null;
+  let drawerAllTabBtn = null;
+  let drawerQuizBtn = null;
+  let drawerResetQuizBtn = null;
+  let drawerSearchInput = null;
+
+  function loadPageVocabFromSession() {
+    try {
+      const raw = sessionStorage.getItem(PAGE_VOCAB_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) pageVocab = parsed;
+    } catch {
+      pageVocab = [];
+    }
+  }
+
+  function persistPageVocabToSession() {
+    try {
+      sessionStorage.setItem(PAGE_VOCAB_STORAGE_KEY, JSON.stringify(pageVocab.slice(0, 120)));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  function wordKey(w) {
+    return String(w || '').trim().toLowerCase();
+  }
+
+  function isWordStarred(word) {
+    const k = wordKey(word);
+    return globalWordbook.some((it) => wordKey(it.word) === k);
+  }
+
+  function recordPageVocab(entry, { autoOpen = false } = {}) {
+    const k = wordKey(entry?.word);
+    if (!k) return;
+    pageVocab = [
+      {
+        word: String(entry.word || '').trim(),
+        phonetic: String(entry.phonetic || ''),
+        pos: String(entry.pos || ''),
+        meaning: String(entry.meaning || ''),
+        memoryTip: String(entry.memoryTip || ''),
+        exampleEn: String(entry.exampleEn || ''),
+        exampleZh: String(entry.exampleZh || ''),
+        contextSentence: String(entry.contextSentence || ''),
+        sourceTitle: String(entry.sourceTitle || document.title || ''),
+        sourceUrl: String(entry.sourceUrl || window.location.href),
+        recordedAt: Date.now(),
+      },
+      ...pageVocab.filter((it) => wordKey(it.word) !== k),
+    ].slice(0, 120);
+    persistPageVocabToSession();
+
+    if (autoOpen && settings.showVocabDrawer !== false && !isDomainBlocked() && !userCollapsedDrawer && !drawerOpen) {
+      setDrawerOpen(true, false);
+    }
+    renderVocabDrawer();
+    pulseDrawerTab();
+  }
+
+  function pulseDrawerTab() {
+    if (!drawerTabBtn) return;
+    drawerTabBtn.classList.remove('iat-pulse');
+    void drawerTabBtn.offsetWidth;
+    drawerTabBtn.classList.add('iat-pulse');
+  }
+
+  function setDrawerOpen(open, byUser = true) {
+    drawerOpen = Boolean(open);
+    if (byUser) {
+      userCollapsedDrawer = !drawerOpen;
+    }
+    if (drawerEl) drawerEl.classList.toggle('iat-drawer-open', drawerOpen);
+    if (drawerTabBtn) drawerTabBtn.classList.toggle('iat-drawer-tab-hidden', drawerOpen);
+    if (drawerOpen) renderVocabDrawer();
+  }
+
+  function syncVocabDrawerVisibility() {
+    const hidden = settings.showVocabDrawer === false || isDomainBlocked();
+    if (drawerTabBtn) {
+      drawerTabBtn.classList.toggle('iat-hidden', hidden);
+      if (!hidden) drawerTabBtn.classList.toggle('iat-drawer-tab-hidden', drawerOpen);
+    }
+    if (drawerEl) {
+      drawerEl.classList.toggle('iat-hidden', hidden);
+      if (hidden) drawerOpen = false;
+    }
+  }
+
+  function renderVocabDrawer() {
+    if (!drawerEl || !drawerListEl) return;
+
+    if (drawerTabCountEl) {
+      drawerTabCountEl.textContent = pageVocab.length > 0 ? String(pageVocab.length) : '';
+    }
+    if (drawerPageTabBtn) {
+      drawerPageTabBtn.textContent = `本页生词 (${pageVocab.length})`;
+      drawerPageTabBtn.classList.toggle('iat-active', drawerTab === 'page');
+    }
+    if (drawerAllTabBtn) {
+      drawerAllTabBtn.textContent = `全部生词 (${globalWordbook.length})`;
+      drawerAllTabBtn.classList.toggle('iat-active', drawerTab === 'all');
+    }
+    if (drawerQuizBtn) {
+      drawerQuizBtn.classList.toggle('iat-active', quizMode);
+      drawerQuizBtn.textContent = quizMode ? '👁 退出自测' : '🙈 遮挡自测';
+    }
+    if (drawerResetQuizBtn) {
+      drawerResetQuizBtn.classList.toggle('iat-hidden', !quizMode || revealedKeys.size === 0);
+    }
+
+    const sourceList = drawerTab === 'page' ? pageVocab : globalWordbook;
+    const q = drawerSearch.trim().toLowerCase();
+    const list = q
+      ? sourceList.filter(
+          (it) =>
+            String(it.word || '').toLowerCase().includes(q) ||
+            String(it.meaning || '').toLowerCase().includes(q)
+        )
+      : sourceList;
+
+    drawerListEl.textContent = '';
+
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'iat-drawer-empty';
+      if (q) {
+        empty.textContent = `没有匹配「${drawerSearch}」的词条`;
+      } else if (drawerTab === 'page') {
+        empty.innerHTML =
+          '阅读本页时，<strong>划选单词点「词」</strong>或按住 <strong>Option / Alt 双击单词</strong>，查过的生词会自动记在这里。';
+      } else {
+        empty.textContent = '总生词本还是空的，在词条卡片上点 ☆ 即可永久收藏。';
+      }
+      drawerListEl.appendChild(empty);
+      return;
+    }
+
+    for (const item of list) {
+      const k = wordKey(item.word);
+      const starred = isWordStarred(item.word);
+      const masked = quizMode && !revealedKeys.has(k);
+
+      const card = document.createElement('div');
+      card.className = `iat-vcard${masked ? ' iat-vcard-masked' : ''}`;
+
+      // Top row: word + phonetic + action buttons
+      const top = document.createElement('div');
+      top.className = 'iat-vcard-top';
+
+      const wordWrap = document.createElement('div');
+      wordWrap.className = 'iat-vcard-title-wrap';
+
+      const wordEl = document.createElement('button');
+      wordEl.className = 'iat-vcard-word';
+      wordEl.textContent = item.word;
+      wordEl.title = '点击美式发音';
+      wordEl.onclick = () => speakEnglish(item.word, 'en-US');
+      wordWrap.appendChild(wordEl);
+
+      const metaLine = document.createElement('div');
+      metaLine.className = 'iat-vcard-meta';
+      if (item.pos) {
+        const pos = document.createElement('span');
+        pos.className = 'iat-vcard-pos';
+        pos.textContent = item.pos;
+        metaLine.appendChild(pos);
+      }
+      if (item.phonetic) {
+        const ph = document.createElement('span');
+        ph.className = 'iat-vcard-ph';
+        ph.textContent = item.phonetic;
+        metaLine.appendChild(ph);
+      }
+      if (metaLine.childNodes.length > 0) wordWrap.appendChild(metaLine);
+
+      const btns = document.createElement('div');
+      btns.className = 'iat-vcard-btns';
+
+      const usBtn = document.createElement('button');
+      usBtn.className = 'iat-vcard-icon-btn';
+      usBtn.textContent = '🔊';
+      usBtn.title = '美式发音';
+      usBtn.onclick = () => speakEnglish(item.word, 'en-US');
+
+      const ukBtn = document.createElement('button');
+      ukBtn.className = 'iat-vcard-icon-btn';
+      ukBtn.textContent = '英';
+      ukBtn.title = '英式发音';
+      ukBtn.onclick = () => speakEnglish(item.word, 'en-GB');
+
+      const starBtn = document.createElement('button');
+      starBtn.className = `iat-vcard-icon-btn${starred ? ' iat-starred' : ''}`;
+      starBtn.textContent = starred ? '★' : '☆';
+      starBtn.title = starred ? '已永久收藏到总生词本（点击取消）' : '永久收藏到总生词本';
+      starBtn.onclick = async () => {
+        if (isWordStarred(item.word)) {
+          const res = await sendMessage({ type: 'DELETE_WORD', word: item.word });
+          if (res?.ok) {
+            globalWordbook = res.wordbook || [];
+            renderVocabDrawer();
+          }
+        } else {
+          const res = await sendMessage({ type: 'SAVE_WORD', entry: item });
+          if (res?.ok) {
+            globalWordbook = res.wordbook || [];
+            renderVocabDrawer();
+            showToast(`已永久收藏「${item.word}」`);
+          }
+        }
+      };
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'iat-vcard-icon-btn iat-vcard-del';
+      delBtn.textContent = '✕';
+      delBtn.title = drawerTab === 'page' ? '从本页记录移除' : '从全部生词本移除';
+      delBtn.onclick = async () => {
+        if (drawerTab === 'page') {
+          pageVocab = pageVocab.filter((x) => wordKey(x.word) !== k);
+          persistPageVocabToSession();
+          renderVocabDrawer();
+        } else {
+          const res = await sendMessage({ type: 'DELETE_WORD', word: item.word });
+          if (res?.ok) {
+            globalWordbook = res.wordbook || [];
+            renderVocabDrawer();
+          }
+        }
+      };
+
+      btns.appendChild(usBtn);
+      btns.appendChild(ukBtn);
+      btns.appendChild(starBtn);
+      btns.appendChild(delBtn);
+
+      top.appendChild(wordWrap);
+      top.appendChild(btns);
+      card.appendChild(top);
+
+      // Meaning & memory tip (blur-masked in Quiz Mode until clicked!)
+      const detail = document.createElement('div');
+      detail.className = `iat-vcard-detail${masked ? ' iat-masked' : ''}`;
+      if (masked) {
+        detail.title = '点击揭晓中文释义';
+        detail.onclick = () => {
+          revealedKeys.add(k);
+          renderVocabDrawer();
+        };
+      }
+
+      const meaningEl = document.createElement('div');
+      meaningEl.className = 'iat-vcard-meaning';
+      meaningEl.textContent = item.meaning || '（无释义）';
+      detail.appendChild(meaningEl);
+
+      if (item.memoryTip) {
+        const tipEl = document.createElement('div');
+        tipEl.className = 'iat-vcard-tip';
+        tipEl.textContent = `💡 ${item.memoryTip}`;
+        detail.appendChild(tipEl);
+      }
+
+      if (masked) {
+        const maskHint = document.createElement('div');
+        maskHint.className = 'iat-mask-pill';
+        maskHint.textContent = '点击揭晓释义';
+        detail.appendChild(maskHint);
+      }
+
+      card.appendChild(detail);
+
+      // Context sentence (always readable in English — great hint during self-quiz!)
+      if (item.contextSentence) {
+        const ctxEl = document.createElement('div');
+        ctxEl.className = 'iat-vcard-ctx';
+        ctxEl.textContent = item.contextSentence;
+        ctxEl.title = '点击朗读原句';
+        ctxEl.onclick = () => speakEnglish(item.contextSentence, 'en-US');
+        card.appendChild(ctxEl);
+      }
+
+      drawerListEl.appendChild(card);
+    }
+  }
+
+  function createVocabDrawer() {
+    if (drawerEl || !document.body) return;
+
+    // Collapsed edge pill tab
+    drawerTabBtn = document.createElement('button');
+    drawerTabBtn.className = 'iat-drawer-tab';
+    drawerTabBtn.setAttribute('translate', 'no');
+    drawerTabBtn.title = '打开右侧生词笔记面板';
+
+    const tabLabel = document.createElement('span');
+    tabLabel.className = 'iat-drawer-tab-label';
+    tabLabel.textContent = '词';
+
+    drawerTabCountEl = document.createElement('span');
+    drawerTabCountEl.className = 'iat-drawer-tab-count';
+
+    drawerTabBtn.appendChild(tabLabel);
+    drawerTabBtn.appendChild(drawerTabCountEl);
+    drawerTabBtn.onclick = () => setDrawerOpen(true, true);
+
+    // Expanded floating drawer
+    drawerEl = document.createElement('aside');
+    drawerEl.className = 'iat-drawer';
+    drawerEl.setAttribute('translate', 'no');
+
+    const header = document.createElement('div');
+    header.className = 'iat-drawer-header';
+
+    const title = document.createElement('div');
+    title.className = 'iat-drawer-title';
+    title.textContent = '生词笔记';
+
+    const headerBtns = document.createElement('div');
+    headerBtns.className = 'iat-drawer-hbtns';
+
+    drawerQuizBtn = document.createElement('button');
+    drawerQuizBtn.className = 'iat-drawer-chip-btn';
+    drawerQuizBtn.textContent = '🙈 遮挡自测';
+    drawerQuizBtn.onclick = () => {
+      quizMode = !quizMode;
+      revealedKeys.clear();
+      renderVocabDrawer();
+    };
+
+    drawerResetQuizBtn = document.createElement('button');
+    drawerResetQuizBtn.className = 'iat-drawer-chip-btn iat-hidden';
+    drawerResetQuizBtn.textContent = '↺ 重遮';
+    drawerResetQuizBtn.title = '重新遮挡全部释义';
+    drawerResetQuizBtn.onclick = () => {
+      revealedKeys.clear();
+      renderVocabDrawer();
+    };
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.className = 'iat-drawer-close-btn';
+    collapseBtn.textContent = '✕';
+    collapseBtn.title = '收起侧边面板';
+    collapseBtn.onclick = () => setDrawerOpen(false, true);
+
+    headerBtns.appendChild(drawerQuizBtn);
+    headerBtns.appendChild(drawerResetQuizBtn);
+    headerBtns.appendChild(collapseBtn);
+    header.appendChild(title);
+    header.appendChild(headerBtns);
+
+    // Segmented tabs: Page vs All
+    const tabs = document.createElement('div');
+    tabs.className = 'iat-drawer-tabs';
+
+    drawerPageTabBtn = document.createElement('button');
+    drawerPageTabBtn.className = 'iat-drawer-seg iat-active';
+    drawerPageTabBtn.onclick = () => {
+      drawerTab = 'page';
+      renderVocabDrawer();
+    };
+
+    drawerAllTabBtn = document.createElement('button');
+    drawerAllTabBtn.className = 'iat-drawer-seg';
+    drawerAllTabBtn.onclick = () => {
+      drawerTab = 'all';
+      renderVocabDrawer();
+    };
+
+    tabs.appendChild(drawerPageTabBtn);
+    tabs.appendChild(drawerAllTabBtn);
+
+    // Search filter
+    const searchWrap = document.createElement('div');
+    searchWrap.className = 'iat-drawer-search-wrap';
+    drawerSearchInput = document.createElement('input');
+    drawerSearchInput.type = 'text';
+    drawerSearchInput.className = 'iat-drawer-search';
+    drawerSearchInput.placeholder = '搜索生词或释义…';
+    drawerSearchInput.addEventListener('input', (e) => {
+      drawerSearch = e.target.value;
+      renderVocabDrawer();
+    });
+    searchWrap.appendChild(drawerSearchInput);
+
+    // Scrollable word list
+    drawerListEl = document.createElement('div');
+    drawerListEl.className = 'iat-drawer-list';
+
+    drawerEl.appendChild(header);
+    drawerEl.appendChild(tabs);
+    drawerEl.appendChild(searchWrap);
+    drawerEl.appendChild(drawerListEl);
+
+    document.body.appendChild(drawerTabBtn);
+    document.body.appendChild(drawerEl);
+
+    syncVocabDrawerVisibility();
+    renderVocabDrawer();
+  }
 
   // -------------------------------------------------------------------------
   // Input Box Triple-Space Chinese -> English Translation
@@ -1722,12 +2153,22 @@
         break;
       }
 
+      case 'WORDBOOK_UPDATED': {
+        if (Array.isArray(msg.wordbook)) {
+          globalWordbook = msg.wordbook;
+          renderVocabDrawer();
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
       case 'SETTINGS_UPDATED': {
         const prevStyle = settings.style;
         const prevModel = settings.model;
         settings = { ...settings, ...(msg.settings || {}) };
         applyVisualAttributes();
         syncFloatingButtonVisibility();
+        syncVocabDrawerVisibility();
         // If translation style or model changed while actively translating, offer smooth notice
         if (isTranslatingPage && (prevStyle !== settings.style || prevModel !== settings.model)) {
           showToast('翻译风格/模型已更新，点击「重新翻译」可应用到已译段落。');
@@ -1750,8 +2191,14 @@
     if (resp?.ok && resp.settings) {
       settings = { ...settings, ...resp.settings };
     }
+    loadPageVocabFromSession();
+    const wbResp = await sendMessage({ type: 'GET_WORDBOOK' });
+    if (wbResp?.ok && Array.isArray(wbResp.wordbook)) {
+      globalWordbook = wbResp.wordbook;
+    }
     applyVisualAttributes();
     createFloatingButton();
+    createVocabDrawer();
 
     // Auto-translate if current domain is in user's autoDomains list and not blocked
     const host = window.location.hostname;

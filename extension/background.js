@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   model: 'auto-fast',       // 'auto-fast' | 'default' | specific model name
   effort: 'low',            // 'low' | 'medium' | 'high'
   showFloatingButton: true,
+  showVocabDrawer: true,
   hoverTranslate: true,
   selectionTranslate: true,
   studyMode: true,
@@ -36,6 +37,15 @@ async function getSettings() {
 async function getWordbook() {
   const stored = await chrome.storage.local.get('wordbook');
   return Array.isArray(stored.wordbook) ? stored.wordbook : [];
+}
+
+async function broadcastWordbook(wordbook) {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id && tab.url && /^https?:|^file:/i.test(tab.url)) {
+      chrome.tabs.sendMessage(tab.id, { type: 'WORDBOOK_UPDATED', wordbook }).catch(() => {});
+    }
+  }
 }
 
 async function saveWordbookEntry(entry) {
@@ -60,6 +70,7 @@ async function saveWordbookEntry(entry) {
     ...filtered,
   ].slice(0, 1000);
   await chrome.storage.local.set({ wordbook: next });
+  broadcastWordbook(next);
   return next;
 }
 
@@ -68,6 +79,7 @@ async function deleteWordbookEntry(word) {
   const key = String(word || '').trim().toLowerCase();
   const next = list.filter((it) => String(it.word || '').trim().toLowerCase() !== key);
   await chrome.storage.local.set({ wordbook: next });
+  broadcastWordbook(next);
   return next;
 }
 
@@ -342,6 +354,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       case 'CLEAR_WORDBOOK': {
         await chrome.storage.local.set({ wordbook: [] });
+        broadcastWordbook([]);
         return { ok: true, wordbook: [] };
       }
 

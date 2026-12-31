@@ -83,6 +83,7 @@ function renderSettingsUI() {
   $('styleSelect').value = settings.style || 'natural';
   $('effortSelect').value = settings.effort || 'low';
   $('showFloatingToggle').checked = Boolean(settings.showFloatingButton);
+  $('showVocabDrawerToggle').checked = settings.showVocabDrawer !== false;
   $('hoverToggle').checked = Boolean(settings.hoverTranslate);
   $('selectionToggle').checked = Boolean(settings.selectionTranslate);
   $('studyModeToggle').checked = settings.studyMode !== false;
@@ -422,6 +423,9 @@ async function init() {
 
   $('showFloatingToggle').addEventListener('change', (e) =>
     updateSetting({ showFloatingButton: e.target.checked })
+  );
+  $('showVocabDrawerToggle').addEventListener('change', (e) =>
+    updateSetting({ showVocabDrawer: e.target.checked })
   );
   $('hoverToggle').addEventListener('change', (e) =>
     updateSetting({ hoverTranslate: e.target.checked })
